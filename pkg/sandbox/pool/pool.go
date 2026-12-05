@@ -1,0 +1,566 @@
+// Package pool is a node's warm pool of pre-built sandbox instances (SBX-060,
+// SBX-061): instances that were booted, or booted and then paused, before anyone
+// asked for them, so that a create can lease one instead of paying a cold boot.
+//
+// # Why a pool, and why two tiers
+//
+// A cold boot from a sealed template costs a disk copy and a boot (roughly 1.5–4 s
+// on the reference host). A sandbox platform needs a create in the low hundreds of
+// milliseconds and must not hold a full VM's memory for every sandbox that is idle.
+// Those two wants are opposite, so the pool keeps two tiers of the same template's
+// instance:
+//
+//	TierPaused   snapshot loaded, VM not running   RAM ~0 (memory image on disk)
+//	TierRunning  booted, agent listening, no work  full VM memory
+//
+// A paused member is the default: it costs the node almost nothing and resumes in a
+// few hundred milliseconds. A running member is opt-in, for a node whose operator
+// would rather spend RAM than the resume time. The pool does not itself pause,
+// resume or boot anything — a member is built by the Filler it is given — so the
+// policy of which tier to keep, and how many, is the operator's, and the mechanism
+// is pkg/snapshot's.
+//
+// # A member is not a sandbox
+//
+// Nothing in this package writes a pkg/sandbox Record. A Record is the control-plane
+// state of a sandbox a caller owns, and its state machine has four states with no
+// "paused" among them (record.go). A pool member is an instance before anyone owns
+// it: it has a provisional identity of its own, it is not in the sandbox inventory,
+// and it is not reaped. A claim is the moment it becomes a sandbox — the Adopter
+// rekeys it to the caller's sandbox ID, applies the network policy and updates the
+// node's registry — which is the spec's "a claim is a lease, not a boot".
+//
+// # The bounds
+//
+// For each pool — a Key, which is a template and a size — the operator declares how
+// many members to keep in each tier. That declared count is the maximum for the
+// tier, and refill never exceeds it. Refill is asynchronous (a claim returns at once
+// and the pool builds the replacement in the background) and bounded (at most
+// Config.MaxFills fills run at once, so a drained pool does not fork-bomb the node).
+//
+// An empty pool is not an error a caller acts on by waiting: Claim returns ErrEmpty
+// at once, and the caller falls back to a cold create. Blocking would make the
+// worst case unbounded, which is the opposite of what a pool is for.
+//
+// # What affinity means here
+//
+// A member can only serve a request for the template and size it was built as. The
+// size is part of the Key, not a hint: a member's memory is fixed at boot, so a 2 GiB
+// paused member cannot answer a 512 MiB request without wasting the node's RAM, and a
+// 512 MiB member cannot answer a 2 GiB one at all. Placement is therefore a lookup by
+// Key and nothing cleverer, and a request for a Key with no declared pool is ErrEmpty
+// rather than a member from a neighbouring pool.
+//
+// # What this slice does not do
+//
+// The pool is the mechanism; the policy that uses it is later M6 slices. This package
+// does not pause an idle member, resume a paused one, take a snapshot, reserve capacity
+// against admission, or drain a node — SBX-062 to SBX-065 own those, and each is wired to
+// a Filler, an Adopter and a Discarder rather than to this pool's internals. Nor is it
+// connected to the daemon yet: pkg/sandboxd builds the Manager, and the pool is a node
+// component a later slice starts beside it. What is here is the thing those slices stand
+// on — a bounded, observable set of warm instances and a lease that cannot be handed out
+// twice.
+package pool
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog/log"
+)
+
+// Tier is which kind of warm member a request wants, and which kind a member is.
+type Tier string
+
+const (
+	// TierPaused is a member whose snapshot is loaded but whose VM is not running:
+	// about no RAM, and a resume rather than a boot to use. It is the default tier.
+	TierPaused Tier = "paused"
+	// TierRunning is a member that is booted and whose guest agent is listening but
+	// which has no workload yet: the fastest to lease, at the cost of a full VM's
+	// memory while it waits. It is an operator's opt-in.
+	TierRunning Tier = "running"
+)
+
+// Valid reports whether t is one of the two tiers.
+func (t Tier) Valid() bool { return t == TierPaused || t == TierRunning }
+
+// normalize turns the zero value into the default tier, so a caller that names no
+// tier asks for the cheap one. Any other value is left for validation to refuse.
+func (t Tier) normalize() Tier {
+	if t == "" {
+		return TierPaused
+	}
+	return t
+}
+
+// Key is the identity of one pool: the template a member was built from and the size
+// it was built at. Two members share a pool only if they can serve the same request,
+// and a size is not interchangeable the way an allowlist is — a member's memory is
+// fixed when it boots — so the size is part of the key.
+//
+// Template is compared exactly, as given. Resolving a caller's reference (a name to
+// its newest version, a pin to its artifact) is pkg/golden's job and the manager's;
+// the pool matches what the operator declared a pool for, so a request and a Spec
+// that name the same template string are the same pool and nothing else is inferred.
+type Key struct {
+	Template string
+	VCPUs    int
+	MemoryMB int
+}
+
+// String renders a key for a message: the template and the shape it is built at.
+func (k Key) String() string {
+	return fmt.Sprintf("%s (%d vCPU, %d MiB)", k.Template, k.VCPUs, k.MemoryMB)
+}
+
+// valid reports whether k describes a pool this package can hold a member for.
+func (k Key) valid() error {
+	if strings.TrimSpace(k.Template) == "" {
+		return fmt.Errorf("%w: a template is required", ErrInvalid)
+	}
+	if k.VCPUs <= 0 {
+		return fmt.Errorf("%w: %s needs a positive vCPU count", ErrInvalid, k.Template)
+	}
+	if k.MemoryMB <= 0 {
+		return fmt.Errorf("%w: %s needs a positive memory size", ErrInvalid, k.Template)
+	}
+	return nil
+}
+
+// Member is one pre-built instance waiting in a pool, or the instance a lease handed
+// to a caller. The pool treats the fields other than ID, Key and Tier as opaque: they
+// are whatever the Filler needs to describe the instance to the Adopter and the
+// caller (a disk, a namespace, an address), and this package neither reads nor
+// rewrites them.
+type Member struct {
+	// ID is the member's provisional identity inside the pool. It is not a sandbox
+	// ID: the Adopter rekeys the instance to the caller's sandbox ID at claim. It
+	// must be unique among the members a pool holds at once, because that uniqueness
+	// is what the "no two leases on one instance" guarantee is made of.
+	ID string
+
+	// Key and Tier say what the member was built as. The pool sets them from the
+	// Spec and the fill it asked for rather than trusting the Filler to repeat them.
+	Key  Key
+	Tier Tier
+
+	// InstanceID is the node's own identity for the running-or-paused VM — the
+	// pkg/vminstance ID the launcher published — so the Adopter can find the process,
+	// the socket and the jail the member lives in.
+	InstanceID string
+	// NetNS is the network namespace the member's VM was started in. A paused member
+	// keeps it; a lease applies the caller's policy to it.
+	NetNS string
+	// Disk is the member's own root filesystem. A paused member's disk is the one its
+	// snapshot will resume onto.
+	Disk string
+}
+
+// ClaimRequest is what a caller asks the pool for: the pool to take from, the tier it
+// would prefer, and the sandbox the member becomes.
+type ClaimRequest struct {
+	// Key is the pool to lease from. It must match a declared Spec exactly.
+	Key
+	// Tier is the preferred tier. Empty means TierPaused. A claim falls back to the
+	// other tier when the preferred one is empty — a warm member of either tier beats
+	// a cold boot — and the returned Lease says which tier it got.
+	Tier Tier
+	// SandboxID is the sandbox the member is rekeyed to. Required: a lease with no
+	// owner would be an instance nobody can find again.
+	SandboxID string
+	// Owner is who asked, passed through to the Adopter for the registry and quota
+	// bookkeeping. Empty is allowed, as it is on a create.
+	Owner string
+	// Allow is the egress allowlist the Adopter applies to the member's namespace.
+	Allow []string
+}
+
+// valid reports whether req describes a lease this pool can make.
+func (r ClaimRequest) valid() error {
+	if err := r.Key.valid(); err != nil {
+		return err
+	}
+	if !r.Tier.normalize().Valid() {
+		return fmt.Errorf("%w: %q is not a tier (want %q or %q)", ErrInvalid, r.Tier, TierPaused, TierRunning)
+	}
+	if strings.TrimSpace(r.SandboxID) == "" {
+		return fmt.Errorf("%w: a claim needs the sandbox ID it is leased to", ErrInvalid)
+	}
+	return nil
+}
+
+// Lease is one member handed to a caller: the instance (rekeyed to the sandbox by the
+// Adopter), the request it answered, and when it was taken.
+type Lease struct {
+	Member  Member
+	Request ClaimRequest
+	At      time.Time
+}
+
+// Filler builds one warm member for a pool: it boots (or resumes and pauses) an
+// instance of this key and tier and returns it ready to be leased, or explains why it
+// could not. It runs in the refill loop, outside the pool's lock, so a slow boot does
+// not stop a claim from another pool.
+//
+// It is an interface for the reason every seam in pkg/sandbox is one: a unit test
+// cannot boot a VMM (and this package's tests must not need KVM), so it hands back the
+// member the real Filler would and holds the pool to the decisions — the count, the
+// bound, the exclusion — that are this package's.
+type Filler interface {
+	Fill(ctx context.Context, key Key, tier Tier) (Member, error)
+}
+
+// Adopter turns a claimed member into a caller's sandbox: it rekeys the instance to
+// the request's sandbox ID, applies that sandbox's network policy (the allowlist) to
+// the namespace the member already has, and updates the node's registry so a reader
+// resolves the sandbox ID, not the provisional one. It returns the member as it now
+// is, so the caller has the instance's current handles.
+//
+// It is the "claim is a lease, not a boot" step made a seam: the mechanics belong to
+// the manager and pkg/vminstance, and the pool owns only when it runs and that it
+// happens after the member is taken out of the pool, never before.
+type Adopter interface {
+	Adopt(ctx context.Context, m Member, req ClaimRequest) (Member, error)
+}
+
+// Discarder frees a member the pool will not keep — one it built but cannot hold
+// (over its maximum), one whose adoption failed, or one a caller released after use.
+// It is how a member that never becomes a sandbox still leaves no instance behind.
+type Discarder interface {
+	Discard(ctx context.Context, m Member) error
+}
+
+// Config configures a Pool. Every seam is required: a pool that cannot build, cannot
+// hand off or cannot free a member is a leak with a scheduler in front of it.
+type Config struct {
+	// Filler builds members. Required.
+	Filler Filler
+	// Adopter hands a claimed member to a sandbox. Required.
+	Adopter Adopter
+	// Discarder frees a member the pool will not keep. Required.
+	Discarder Discarder
+
+	// MaxFills is how many fills may run at once. Zero means DefaultMaxFills. It is
+	// the bound on refill: a pool drained by many claims at once does not start one
+	// boot per slot all together.
+	MaxFills int
+
+	// Now is the clock a lease is stamped with. Nil is time.Now.
+	Now func() time.Time
+}
+
+// DefaultMaxFills is how many members a refill builds at once when the node does not
+// say. Two is a compromise: enough that one drained pool refills without serializing
+// every member, few enough that a dozen pools waking at once cannot saturate the node.
+const DefaultMaxFills = 2
+
+// Spec declares one pool: a key and how many members of each tier to keep warm. It is
+// the operator's statement of "expected concurrency plus headroom" for this template
+// and size, and the count is the maximum refill will not exceed.
+type Spec struct {
+	Key
+	// Paused and Running are how many members to keep in each tier. A tier with zero
+	// keeps none, which is how a node opts out of the RAM cost of the running tier or
+	// out of a pool altogether.
+	Paused  int
+	Running int
+}
+
+// valid reports whether the spec describes a pool this package can keep.
+func (s Spec) valid() error {
+	if err := s.Key.valid(); err != nil {
+		return err
+	}
+	if s.Paused < 0 {
+		return fmt.Errorf("%w: pool %s would keep %d paused members", ErrInvalid, s.Key, s.Paused)
+	}
+	if s.Running < 0 {
+		return fmt.Errorf("%w: pool %s would keep %d running members", ErrInvalid, s.Key, s.Running)
+	}
+	return nil
+}
+
+// ErrEmpty means the pool has no warm member to lease for the requested key and tier
+// right now. It is not a failure: a caller handles it by falling back to a cold
+// create. It is a typed value rather than a wait so that the slow path is the
+// caller's to bound, not this package's to hide.
+var ErrEmpty = errors.New("pool: no warm member available")
+
+// ErrInvalid means the request or the pool's configuration cannot be acted on: a
+// missing template, a non-positive size, a tier that is not a tier.
+var ErrInvalid = errors.New("pool: invalid")
+
+// poolState is one declared pool: the members it holds per tier, and how many of each
+// the operator asked it to keep.
+type poolState struct {
+	paused  []Member
+	running []Member
+	max     map[Tier]int
+}
+
+// take removes one member, preferring the requested tier and falling back to the
+// other. It returns false when both tiers are empty. It is called with the pool's lock
+// held, which is what makes two concurrent claims unable to get the same member: the
+// slice is the only source, and removing from it is the lease.
+func (s *poolState) take(preferred Tier) (Member, Tier, bool) {
+	if preferred == TierRunning {
+		if m, ok := pop(&s.running); ok {
+			return m, TierRunning, true
+		}
+		if m, ok := pop(&s.paused); ok {
+			return m, TierPaused, true
+		}
+		return Member{}, "", false
+	}
+	if m, ok := pop(&s.paused); ok {
+		return m, TierPaused, true
+	}
+	if m, ok := pop(&s.running); ok {
+		return m, TierRunning, true
+	}
+	return Member{}, "", false
+}
+
+// pop removes the last member of a slice, or reports that it had none.
+func pop(list *[]Member) (Member, bool) {
+	n := len(*list)
+	if n == 0 {
+		return Member{}, false
+	}
+	m := (*list)[n-1]
+	*list = (*list)[:n-1]
+	return m, true
+}
+
+// Pool is one node's warm pools, keyed by template and size. It is safe for
+// concurrent use: a claim and a refill can run at once, and two claims racing for the
+// last member are ordered by the lock so exactly one gets it.
+type Pool struct {
+	cfg Config
+
+	mu    sync.Mutex
+	pools map[Key]*poolState
+	order []Key // declaration order, so refill walks the pools deterministically
+
+	// refillMu serializes refill passes, so two of them cannot both decide a pool is
+	// short and then overfill it. Claims never take it.
+	refillMu sync.Mutex
+	// maxFills is how many members a refill pass builds at once: the bound that keeps a
+	// drained node from starting one boot per hole.
+	maxFills int
+	// wake carries at most one pending "a pool is short" signal. A claim sends without
+	// blocking; a refill drains it, so many claims between two refills cost one pass.
+	wake chan struct{}
+	// leases is the node's live leases and the record of which instance belongs to
+	// which sandbox (SBX-061, lease.go). It is the pool's, not a global, because two
+	// pools on one node share no member and therefore no lease.
+	leases *Ledger
+}
+
+// New builds a pool from the node's declared specs, or says what is missing. It
+// refuses a configuration it cannot honour — a missing seam, a non-positive size, a
+// negative count, the same key declared twice — because a pool that guessed at one of
+// these would hold members it cannot hand off or count.
+func New(cfg Config, specs ...Spec) (*Pool, error) {
+	if cfg.Filler == nil {
+		return nil, errors.New("pool: a filler is required: the pool has no other way to build a member")
+	}
+	if cfg.Adopter == nil {
+		return nil, errors.New("pool: an adopter is required: a claimed member has to become the caller's sandbox")
+	}
+	if cfg.Discarder == nil {
+		return nil, errors.New("pool: a discarder is required: a member the pool will not keep must be freed")
+	}
+	if cfg.MaxFills < 0 {
+		return nil, fmt.Errorf("pool: max fills %d is negative", cfg.MaxFills)
+	}
+	maxFills := cfg.MaxFills
+	if maxFills == 0 {
+		maxFills = DefaultMaxFills
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+
+	p := &Pool{
+		cfg:      cfg,
+		pools:    make(map[Key]*poolState, len(specs)),
+		order:    make([]Key, 0, len(specs)),
+		maxFills: maxFills,
+		wake:     make(chan struct{}, 1),
+		leases:   NewLedger(),
+	}
+	p.cfg.Now = now
+
+	for _, spec := range specs {
+		if err := spec.valid(); err != nil {
+			return nil, err
+		}
+		if _, dup := p.pools[spec.Key]; dup {
+			return nil, fmt.Errorf("%w: pool %s is declared twice", ErrInvalid, spec.Key)
+		}
+		p.pools[spec.Key] = &poolState{
+			max: map[Tier]int{
+				TierPaused:  spec.Paused,
+				TierRunning: spec.Running,
+			},
+		}
+		p.order = append(p.order, spec.Key)
+	}
+	return p, nil
+}
+
+// Claim leases one warm member and hands it to the sandbox the request names. It takes
+// the member out of the pool first — so a concurrent claim cannot also take it — then
+// reserves its instance and the sandbox in the lease ledger, then asks the Adopter to
+// rekey it. If adoption fails the member is discarded rather than returned, because a
+// half-adopted instance is not warm for anyone.
+//
+// It returns ErrEmpty at once when no member is available, having asked for a refill
+// on the way out, so the caller can cold-create while the pool rebuilds. ErrLeased means
+// the sandbox or the instance is already on another lease, which the ledger refuses
+// before the Adopter can reach the instance. Any other error is a real one and leaves
+// the member freed.
+func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
+	if err := req.valid(); err != nil {
+		return Lease{}, err
+	}
+
+	p.mu.Lock()
+	state, ok := p.pools[req.Key]
+	if !ok {
+		p.mu.Unlock()
+		return Lease{}, fmt.Errorf("%w: no pool for %s", ErrEmpty, req.Key)
+	}
+	member, tier, ok := state.take(req.Tier.normalize())
+	p.mu.Unlock()
+
+	if !ok {
+		// Nothing to lease: ask the pool to rebuild, but do not wait for it. The
+		// caller's fallback is a cold create, which must not queue behind a boot.
+		p.kick()
+		return Lease{}, fmt.Errorf("%w: %s", ErrEmpty, req.Key)
+	}
+	// The tier is the one the member was really in, which a fallback may have made
+	// different from the request's preference.
+	member.Tier = tier
+
+	// The ledger is what makes "no two leases on one instance" true no matter how the
+	// member got here: a filler that reused an instance ID, two pools over one template,
+	// an adopter retried after a partial failure. A conflict puts the member back where
+	// it came from — it is still warm, nothing was done to it — and refuses the claim.
+	if err := p.leases.Reserve(member, req); err != nil {
+		p.putBack(req.Key, member)
+		return Lease{}, err
+	}
+
+	adopted, err := p.cfg.Adopter.Adopt(ctx, member, req)
+	if err != nil {
+		// The member is out of the pool and not usable: free it, drop the reservation
+		// and refill the slot.
+		p.leases.Release(req.SandboxID)
+		p.discard(ctx, member)
+		p.kick()
+		return Lease{}, fmt.Errorf("pool: adopt a member for sandbox %q: %w", req.SandboxID, err)
+	}
+
+	lease := Lease{Member: adopted, Request: req, At: p.cfg.Now().UTC()}
+	if err := p.leases.Commit(req.SandboxID, lease); err != nil {
+		p.leases.Release(req.SandboxID)
+		p.discard(ctx, adopted)
+		p.kick()
+		return Lease{}, err
+	}
+
+	// A leased slot is a hole: refill it now, in the background.
+	p.kick()
+	return lease, nil
+}
+
+// Release gives a lease back. The member is discarded, not returned to the pool: an
+// instance that served a sandbox carries that sandbox's writes on its disk and in its
+// memory, so it is not warm for the next caller — it is that caller's evidence. The
+// lease's keys are freed and the slot is refilled with a fresh member in the background.
+func (p *Pool) Release(ctx context.Context, lease Lease) error {
+	p.leases.Release(lease.Request.SandboxID)
+	err := p.cfg.Discarder.Discard(ctx, lease.Member)
+	p.kick()
+	return err
+}
+
+// Lease returns the lease a sandbox holds, if it still holds one. It is how a caller
+// checks whether an ID is a pool member without a second record of it anywhere.
+func (p *Pool) Lease(sandbox string) (Lease, bool) {
+	return p.leases.Lookup(sandbox)
+}
+
+// putBack returns a member a refused claim took out of its pool. It is only ever a
+// member nothing has been done to — the ledger refused before the Adopter ran — so it is
+// still as warm as when it was taken.
+func (p *Pool) putBack(key Key, m Member) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	state, ok := p.pools[key]
+	if !ok {
+		return
+	}
+	list := &state.paused
+	if m.Tier == TierRunning {
+		list = &state.running
+	}
+	if len(*list) < state.max[m.Tier] {
+		*list = append(*list, m)
+	}
+}
+
+// Available reports how many members each tier holds for a key right now. A key with
+// no declared pool reports zero for both. It is what a metrics exporter reads — the
+// `sandbox_pool_available{tier}` gauge — and what a test asserts a refill against.
+func (p *Pool) Available(key Key) map[Tier]int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	counts := map[Tier]int{TierPaused: 0, TierRunning: 0}
+	state, ok := p.pools[key]
+	if !ok {
+		return counts
+	}
+	counts[TierPaused] = len(state.paused)
+	counts[TierRunning] = len(state.running)
+	return counts
+}
+
+// Keys returns the declared pools in the order they were declared, so a caller can
+// walk them without taking the map's order for a decision.
+func (p *Pool) Keys() []Key {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]Key(nil), p.order...)
+}
+
+// kick asks for a refill without blocking. The channel is buffered to one, so a burst
+// of claims between two passes collapses into the single pass that matters.
+func (p *Pool) kick() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+// discard frees one member, reporting but not propagating a failure: a member that
+// cannot be freed is a leak the next pass or the node's own sweep will find, and it
+// must not turn a lease into a second error a caller has no way to act on.
+func (p *Pool) discard(ctx context.Context, m Member) {
+	if err := p.cfg.Discarder.Discard(ctx, m); err != nil {
+		log.Warn().Err(err).
+			Str("member", m.ID).
+			Str("instance", m.InstanceID).
+			Msg("Could not free a warm pool member; it is a leak the node's own sweep will find")
+	}
+}
