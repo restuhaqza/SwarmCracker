@@ -26,23 +26,24 @@ window, which is the change that makes a snapshot inconsistent. The two halves
 pulled in opposite directions, and the milestone stayed open on a number while
 the property it actually needed was already implemented and tested.
 
-The latency number is also not measurable in the environment the project has.
-Every checkpoint measurement so far comes from a **shared lab host** that also
-runs `swarmd` and other work. #121's acceptance criteria already refuse to judge
-a timing target on that host for cold start — "a shared host is not reference
-hardware, and reading it as a threshold would measure the neighbouring
-workload" — and the same reasoning applies here: pause duration is dominated by
-disk copy cost, which depends on the filesystem, the disk size and the host's
-I/O contention. A shared lab host has none of those fixed.
+Nor is the latency number measurable in the environment the project has. No run
+has recorded pause duration against a 2 GiB memory image at all, and the hosts
+available are **shared lab hosts** that also run `swarmd` and other work. #121's
+acceptance criteria already refuse to judge a timing target on such a host for
+cold start — "a shared host is not reference hardware, and reading it as a
+threshold would measure the neighbouring workload" — and the same reasoning
+applies here: pause duration is dominated by disk copy cost, which depends on
+the filesystem, the disk size and the host's I/O contention, none of which a
+shared host holds fixed.
 
-What the codebase *does* now record is the fact that makes a pause duration
+What the codebase *does* already record is the fact that makes a pause duration
 attributable: `SnapshotInfo.DiskCopy` (and `SandboxRecord.DiskCopy`) reports how
-the disk copy was made — `reflink` (FICLONE, shares the source's blocks, costs no
-data), `sparse` (data extents only, holes kept) or `full` (every byte). On a
-filesystem with reflink the same 2 GiB checkpoint is a metadata operation; on one
-without, it is 2 GiB of writes inside the pause. The mode is read back from the
-copy itself rather than inferred, so an operator with a slow checkpoint can tell
-storage from product before blaming a latency budget.
+the disk copy was made — `reflink` (FICLONE, shares the source's blocks, so no
+file data is written), `sparse` (data extents only, holes kept) or `full` (every
+byte). On a filesystem with reflink the same 2 GiB checkpoint writes no file
+data; on one without, it writes 2 GiB inside the pause. The mode is read back
+from the copy itself rather than inferred, so an operator with a slow checkpoint
+can tell storage from product before blaming a latency budget.
 
 ## Decision
 
@@ -73,11 +74,13 @@ target, with the conditions under which it is measured and the reason it matters
   checkpoint of a 2 GiB-memory guest, **with the copy mode recorded** in the same
   run (`disk_copy`: `reflink`, `sparse` or `full`). A pause figure without its
   copy mode is not attributable and is not a reading of the product.
-- **Why it matters, and to whom:** the pause is *idle cost* only once the pool
-  exists. A sandbox being paused for snapshot/checkpoint is unavailable for that
-  window; M6 (#128) is what turns that window into the 200–500 ms resume claim it
-  advertises for a `paused` pool tier. Until M6 defines and implements pause/resume
-  under load, the 1.5 s number has no consumer deciding against it.
+- **Why it matters, and to whom:** the pause window is what an idle sandbox pays to be
+  checkpointed, and what drain pays to checkpoint the remainder. M6 (#128) is the
+  milestone that turns checkpointing into a product feature — a `paused` pool tier
+  claimed at 200–500 ms, with `Done when` targets of warm create p95 ≤ 500 ms and
+  resume p95 ≤ 700 ms — and that is when a slow pause becomes a user-visible cost
+  rather than an internal detail. Until M6 implements pause/resume under load, the
+  1.5 s number has no consumer deciding against it.
 
 **Trigger:** the target is measured and enforced when **M6 (#128) implements the
 paused pool tier (SBX-060/SBX-061/SBX-062)**, because that is the first caller
