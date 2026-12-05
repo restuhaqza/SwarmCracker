@@ -489,6 +489,40 @@ func TestAvailableReportsBothTiersAndUnknownKeys(t *testing.T) {
 	assert.Equal(t, map[Tier]int{TierPaused: 0, TierRunning: 0}, unknown)
 }
 
+// TestHeldMemoryMBIsTheRunningTiersMemory is SBX-063's pool side, and the tier rule is
+// the point: a running member's guest memory is spent, a paused member's is a file on
+// disk and costs nothing. Counted any other way the pool would either under-reserve (and
+// double-book a running VM) or over-reserve (and defeat the paused tier's whole purpose).
+func TestHeldMemoryMBIsTheRunningTiersMemory(t *testing.T) {
+	small := Key{Template: "small@1", VCPUs: 1, MemoryMB: 256}
+	large := Key{Template: "large@1", VCPUs: 2, MemoryMB: 1024}
+	h := newHarness(t, Spec{Key: small, Paused: 2, Running: 1}, Spec{Key: large, Paused: 1, Running: 1})
+
+	assert.Equal(t, int64(0), h.pool.HeldMemoryMB(), "an empty pool holds no memory")
+
+	require.NoError(t, fill(t, h, small, TierPaused))
+	require.NoError(t, fill(t, h, small, TierPaused))
+	require.NoError(t, fill(t, h, small, TierRunning))
+	require.NoError(t, fill(t, h, large, TierPaused))
+	require.NoError(t, fill(t, h, large, TierRunning))
+
+	// One running member of each pool: 256 + 1024. The three paused members hold a memory
+	// image on disk each and no RAM, so the node does not reserve for them.
+	assert.Equal(t, int64(256+1024), h.pool.HeldMemoryMB())
+
+	// A claim of the running large member takes its memory out of the pool: the sandbox's
+	// own record counts it from there, so the node is not charged twice.
+	_, err := h.pool.Claim(context.Background(), ClaimRequest{Key: large, Tier: TierRunning, SandboxID: "sbx-1"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(256), h.pool.HeldMemoryMB(), "a leased member is no longer the pool's memory")
+
+	// A claim that has only a paused member to give takes one, and costs the node
+	// nothing more: the paused tier is why a node can hold many and stay cheap.
+	_, err = h.pool.Claim(context.Background(), ClaimRequest{Key: large, Tier: TierRunning, SandboxID: "sbx-2"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(256), h.pool.HeldMemoryMB(), "leasing the paused member reserves no RAM")
+}
+
 // TestKeysAreInDeclarationOrder: a refill walks the pools in a fixed order, so the
 // sequence of fills a node makes is reproducible.
 func TestKeysAreInDeclarationOrder(t *testing.T) {

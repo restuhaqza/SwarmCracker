@@ -207,6 +207,12 @@ type QuotaError struct {
 	Limit     int64
 	Used      int64
 	Requested int64
+	// Warm is how much of Used is the node's warm pool rather than a sandbox: guest
+	// memory held by pre-built instances nobody has leased yet. It is zero on a node
+	// with no pool, and it is part of Used, not an addition to it — it is there so a
+	// refusal can say "the pool is holding N MiB" instead of listing a number the
+	// caller cannot account for.
+	Warm int64
 	// RetryAfter is how long the caller should wait before asking again. It is the
 	// node's hint, not a promise: a sandbox that is removed or reaped frees its share
 	// sooner.
@@ -224,8 +230,15 @@ func (e *QuotaError) Error() string {
 		return fmt.Sprintf("sandbox: owner %s already holds %d of the %d sandboxes this node allows one owner",
 			owner, e.Used, e.Limit)
 	case QuotaResourceNodeMemoryMB:
-		return fmt.Sprintf("sandbox: this node has %d MiB of %d MiB of sandbox memory in use; the %d MiB this sandbox asked for does not fit",
+		msg := fmt.Sprintf("sandbox: this node has %d MiB of %d MiB of sandbox memory in use; the %d MiB this sandbox asked for does not fit",
 			e.Used, e.Limit, e.Requested)
+		// When the pool is why the node is full, say so: the caller's next move is to
+		// wait for a member to be claimed or the operator to shrink the pool, not to ask
+		// for a smaller sandbox it did not want.
+		if e.Warm > 0 {
+			msg += fmt.Sprintf(" (%d MiB of it is held by the warm pool)", e.Warm)
+		}
+		return msg
 	case QuotaResourceNodeDiskMB:
 		return fmt.Sprintf("sandbox: this node has %d MiB of %d MiB of sandbox disk in use; the %d MiB this sandbox needs does not fit",
 			e.Used, e.Limit, e.Requested)
@@ -240,9 +253,16 @@ func (e *QuotaError) Unwrap() error { return ErrQuota }
 
 // held is what the node's existing sandboxes already hold: one owner's share, and the
 // node's memory and disk.
+//
+// memoryMB includes the warm pool's memory (warmMB), not only the sandboxes': a running
+// member is RAM the node has already promised to a booted VM nobody has leased, so it is
+// spent before any create asks for anything. Keeping the two apart in the struct is what
+// lets a refusal say how much of the node the pool is holding, instead of blaming the
+// caller for a number the pool produced.
 type held struct {
 	owners    map[string]int
 	memoryMB  int64
+	warmMB    int64
 	diskBytes int64
 }
 
@@ -267,6 +287,19 @@ func (m *Manager) heldNow() (held, error) {
 		h.owners[rec.Owner]++
 		h.memoryMB += int64(rec.MemoryMB)
 		h.diskBytes += diskBytes(rec.Disk)
+	}
+
+	// The pool's memory is counted on top of the sandboxes', because it is memory the
+	// node has already given to a booted VM that nobody has leased yet. A claim that
+	// takes a member moves that memory from the pool's column to the sandbox's at the
+	// next measurement, so it is counted exactly once — by the pool before the lease,
+	// by the record after it. The transient is a member already leased and still listed
+	// as warm inside one Claim; HeldMemoryMB is what makes that window the pool's to get
+	// right, and the sandbox's record is written before the member leaves the pool's
+	// accounting. A paused member contributes nothing, because its memory is on disk.
+	if m.cfg.WarmPool != nil {
+		h.warmMB = m.cfg.WarmPool.HeldMemoryMB()
+		h.memoryMB += h.warmMB
 	}
 	return h, nil
 }
@@ -448,6 +481,11 @@ func (m *Manager) admitOne(current held, size sandboxSize, reservation int64, ow
 			Limit:     int64(quota.MemoryMB),
 			Used:      current.memoryMB,
 			Requested: int64(size.memoryMB),
+			// The pool's share is reported so a refusal caused by warm members reads as
+			// the pool holding the node, not as the caller asking for too much: a caller
+			// that could see only its own sandboxes would retry a request that will never
+			// fit while the pool is warm.
+			Warm: current.warmMB,
 		})
 	}
 
