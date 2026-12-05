@@ -180,6 +180,28 @@ type Config struct {
 	// Now is the clock the records are stamped with. Nil is time.Now. It is a seam
 	// because the reaper's whole decision is a comparison against the node's clock.
 	Now func() time.Time
+
+	// WarmPool is the node's warm pool, when it has one (pkg/sandbox/pool). Admission
+	// counts what it holds against the node's memory, because a warm member is guest
+	// memory reserved on the node before any sandbox asked for it: leaving it out
+	// would let the pool and a create both be promised the same RAM, which is the
+	// double-booking the pool and the quota exist to prevent.
+	//
+	// It is a narrow interface rather than the pool itself for two reasons: a node with
+	// no pool is the common case, and this package must not grow a dependency on the
+	// pool's internals to know how much memory it is holding. Nil means no pool, and
+	// then admission counts only sandboxes.
+	WarmPool WarmPool
+}
+
+// WarmPool is the part of a warm pool that admission needs: the guest memory its members
+// hold as RAM right now. Paused members hold none (their memory is a file on disk), so a
+// node can keep a large paused tier and still admit the sandboxes it has memory for.
+// See Config.WarmPool.
+type WarmPool interface {
+	// HeldMemoryMB is the guest memory the pool holds as RAM at this instant: every
+	// running member, in every declared pool.
+	HeldMemoryMB() int64
 }
 
 // Manager creates, runs and removes sandboxes on one node. It is safe for

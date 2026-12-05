@@ -534,6 +534,35 @@ func (p *Pool) Keys() []Key {
 	return append([]Key(nil), p.order...)
 }
 
+// HeldMemoryMB is the guest memory the pool is holding right now, which admission counts
+// against the node's memory (pkg/sandbox's WarmPool) so the pool and a create cannot both
+// be promised the same RAM.
+//
+// It counts the RUNNING tier and not the paused one, and that is the pool's whole cost
+// story rather than a shortcut: a paused member's memory is a file on disk, so it holds
+// no RAM and admits a create the node can actually serve — that is what lets a node keep
+// dozens of paused sandboxes in a fraction of the memory they would use running. A running
+// member is booted, so its guest memory is spent from the moment the pool fills the slot,
+// whether or not anyone has leased it. Counting paused members too would reserve memory
+// the node is not using and turn the tier that makes the pool cheap into the one that
+// makes it expensive to fill.
+//
+// A member leaves this count when a claim takes it out of the pool under the lock, and
+// the sandbox's own record counts it from then on. The one window where both could count
+// it is inside a single Claim, between the take and the record write, and it is the
+// conservative side: the node briefly believes it has less RAM than it has, never more.
+func (p *Pool) HeldMemoryMB() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var total int64
+	for _, state := range p.pools {
+		for _, m := range state.running {
+			total += int64(m.Key.MemoryMB)
+		}
+	}
+	return total
+}
+
 // kick asks for a refill without blocking. The channel is buffered to one, so a burst
 // of claims between two passes collapses into the single pass that matters.
 func (p *Pool) kick() {
