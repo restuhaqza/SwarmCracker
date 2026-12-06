@@ -97,25 +97,35 @@ func (f *fakeFiller) calls() []fillCall {
 // fakeAdopter rekeys a member and records the adoption, and can be made to fail so a
 // test can check that a member whose adoption failed is freed rather than kept. rekeyTo
 // makes it hand back an instance ID other than the one it was given, which is how a test
-// drives Commit's re-check.
+// drives Commit's re-check. probe, when set, runs after Reserve has taken the member and
+// before the ledger commits it — the exact window a test needs to see whether the pool is
+// still counting an uncommitted reservation.
 type fakeAdopter struct {
 	mu       sync.Mutex
 	adopted  []ClaimRequest
 	failWith error
 	rekeyTo  string
+	probe    func()
 }
 
 func (a *fakeAdopter) Adopt(_ context.Context, m Member, req ClaimRequest) (Member, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.failWith != nil {
-		return Member{}, a.failWith
+	failWith, rekeyTo, probe := a.failWith, a.rekeyTo, a.probe
+	a.mu.Unlock()
+
+	if probe != nil {
+		probe()
 	}
+	if failWith != nil {
+		return Member{}, failWith
+	}
+	a.mu.Lock()
 	a.adopted = append(a.adopted, req)
+	a.mu.Unlock()
 	m.ID = req.SandboxID
 	m.Key = req.Key
-	if a.rekeyTo != "" {
-		m.InstanceID = a.rekeyTo
+	if rekeyTo != "" {
+		m.InstanceID = rekeyTo
 	}
 	return m, nil
 }
@@ -501,6 +511,59 @@ func TestCommitFailureLeavesNoReservation(t *testing.T) {
 	assert.Len(t, h.discarder.all(), 1)
 }
 
+// TestAClaimOnThePausedTierReservesNoRAM is the other half of the tier rule: a paused
+// member's memory is on disk, so claiming one must not make the pool report RAM it is not
+// holding. Counting it would inflate HeldMemoryMB and refuse creates the node can serve —
+// the over-reserve the paused tier exists to avoid.
+func TestAClaimOnThePausedTierReservesNoRAM(t *testing.T) {
+	paused := Key{Template: "base@1", VCPUs: 2, MemoryMB: 2048}
+	h := newHarness(t, Spec{Key: paused, Paused: 1})
+	require.NoError(t, fill(t, h, paused, TierPaused))
+	require.Equal(t, int64(0), h.pool.HeldMemoryMB(), "a paused member holds no RAM")
+
+	var duringHandoff, duringReserved int64
+	h.adopter.probe = func() {
+		duringHandoff = h.pool.HeldMemoryMB()
+		duringReserved = h.pool.ReservedMemoryMB()
+	}
+	_, err := h.pool.Claim(context.Background(), ClaimRequest{Key: paused, SandboxID: "sbx-1"})
+	require.NoError(t, err)
+
+	assert.Equal(t, int64(0), duringHandoff, "a paused member in the handoff window still holds no RAM")
+	assert.Equal(t, int64(0), duringReserved, "and it contributes nothing to the credit")
+}
+
+// TestAnUncommittedClaimIsStillCounted is H5's under-count half against the real pool: a
+// running member whose claim has reserved it but whose sandbox record is not written yet
+// must still be in HeldMemoryMB. If the pool dropped it at Reserve, the sandbox's record
+// would land after the memory was briefly free, and the window between the two would admit
+// a create that overcommits the node.
+func TestAnUncommittedClaimIsStillCounted(t *testing.T) {
+	running := Key{Template: "base@1", VCPUs: 1, MemoryMB: 1024}
+	h := newHarness(t, Spec{Key: running, Running: 1})
+	require.NoError(t, fill(t, h, running, TierRunning))
+	require.Equal(t, int64(1024), h.pool.HeldMemoryMB())
+
+	// Observe the pool from inside Adopt: the member is reserved and taken, the record
+	// does not exist yet, which is precisely the handoff window.
+	var duringHandoff int64
+	var duringReserved int64
+	h.adopter.probe = func() {
+		duringHandoff = h.pool.HeldMemoryMB()
+		duringReserved = h.pool.ReservedMemoryMB()
+	}
+
+	_, err := h.pool.Claim(context.Background(), ClaimRequest{Key: running, Tier: TierRunning, SandboxID: "sbx-1"})
+	require.NoError(t, err)
+
+	assert.Equal(t, int64(1024), duringHandoff, "a reserved running member is still counted while its record is being written")
+	assert.Equal(t, int64(1024), duringReserved, "and it is exactly the reservation a leasing create is credited for")
+
+	// Once committed, the pool stops counting it; the sandbox record carries it from here.
+	assert.Equal(t, int64(0), h.pool.HeldMemoryMB())
+	assert.Equal(t, int64(0), h.pool.ReservedMemoryMB())
+}
+
 // TestReleaseDiscardsAndRefills checks the post-use rule: a lease given back is freed
 // (its disk carries the sandbox's writes, so it is not warm for anyone else) and the
 // slot is refilled. It also pins the ordering the review found unmeasured: the discard
@@ -608,6 +671,40 @@ func TestAvailableReportsBothTiersAndUnknownKeys(t *testing.T) {
 	assert.Equal(t, map[Tier]int{TierPaused: 1, TierRunning: 2}, h.pool.Available(baseKey))
 	unknown := h.pool.Available(Key{Template: "nope", VCPUs: 1, MemoryMB: 1})
 	assert.Equal(t, map[Tier]int{TierPaused: 0, TierRunning: 0}, unknown)
+}
+
+// TestHeldMemoryMBIsTheRunningTiersMemory is SBX-063's pool side, and the tier rule is
+// the point: a running member's guest memory is spent, a paused member's is a file on
+// disk and costs nothing. Counted any other way the pool would either under-reserve (and
+// double-book a running VM) or over-reserve (and defeat the paused tier's whole purpose).
+func TestHeldMemoryMBIsTheRunningTiersMemory(t *testing.T) {
+	small := Key{Template: "small@1", VCPUs: 1, MemoryMB: 256}
+	large := Key{Template: "large@1", VCPUs: 2, MemoryMB: 1024}
+	h := newHarness(t, Spec{Key: small, Paused: 2, Running: 1}, Spec{Key: large, Paused: 1, Running: 1})
+
+	assert.Equal(t, int64(0), h.pool.HeldMemoryMB(), "an empty pool holds no memory")
+
+	require.NoError(t, fill(t, h, small, TierPaused))
+	require.NoError(t, fill(t, h, small, TierPaused))
+	require.NoError(t, fill(t, h, small, TierRunning))
+	require.NoError(t, fill(t, h, large, TierPaused))
+	require.NoError(t, fill(t, h, large, TierRunning))
+
+	// One running member of each pool: 256 + 1024. The three paused members hold a memory
+	// image on disk each and no RAM, so the node does not reserve for them.
+	assert.Equal(t, int64(256+1024), h.pool.HeldMemoryMB())
+
+	// A claim of the running large member takes its memory out of the pool: the sandbox's
+	// own record counts it from there, so the node is not charged twice.
+	_, err := h.pool.Claim(context.Background(), ClaimRequest{Key: large, Tier: TierRunning, SandboxID: "sbx-1"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(256), h.pool.HeldMemoryMB(), "a leased member is no longer the pool's memory")
+
+	// A claim that has only a paused member to give takes one, and costs the node
+	// nothing more: the paused tier is why a node can hold many and stay cheap.
+	_, err = h.pool.Claim(context.Background(), ClaimRequest{Key: large, Tier: TierRunning, SandboxID: "sbx-2"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(256), h.pool.HeldMemoryMB(), "leasing the paused member reserves no RAM")
 }
 
 // TestKeysAreInDeclarationOrder: a refill walks the pools in a fixed order, so the

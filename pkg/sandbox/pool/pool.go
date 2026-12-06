@@ -13,12 +13,19 @@
 //	TierPaused   snapshot loaded, VM not running   RAM ~0 (memory image on disk)
 //	TierRunning  booted, agent listening, no work  full VM memory
 //
-// A paused member is the default: it costs the node almost nothing and resumes in a
-// few hundred milliseconds. A running member is opt-in, for a node whose operator
-// would rather spend RAM than the resume time. The pool does not itself pause,
+// A paused member is the default: it is meant to cost the node almost nothing and to
+// resume in a few hundred milliseconds. A running member is opt-in, for a node whose
+// operator would rather spend RAM than the resume time. The pool does not itself pause,
 // resume or boot anything — a member is built by the Filler it is given — so the
 // policy of which tier to keep, and how many, is the operator's, and the mechanism
 // is pkg/snapshot's.
+//
+// What "almost nothing" relies on, and what this package does not do about it: that the
+// Filler really has paused the member (its memory written to a file, its VM not running),
+// and that a member's disk and memory image are accounted for somewhere. This slice does
+// neither — it treats a paused member as costing no RAM and it does not measure a member's
+// disk — so those are prerequisites of wiring the pool to a node, recorded with the other
+// limits below.
 //
 // # A member is not a sandbox
 //
@@ -54,13 +61,24 @@
 // # What this slice does not do
 //
 // The pool is the mechanism; the policy that uses it is later M6 slices. This package
-// does not pause an idle member, resume a paused one, take a snapshot, reserve capacity
-// against admission, or drain a node — SBX-062 to SBX-065 own those, and each is wired to
-// a Filler, an Adopter and a Discarder rather than to this pool's internals. Nor is it
-// connected to the daemon yet: pkg/sandboxd builds the Manager, and the pool is a node
-// component a later slice starts beside it. What is here is the thing those slices stand
-// on — a bounded, observable set of warm instances and a lease that cannot be handed out
-// twice.
+// does not pause an idle member, resume a paused one, take a snapshot or drain a node —
+// SBX-062, SBX-064 and SBX-065 own those, and each is wired to a Filler, an Adopter and a
+// Discarder rather than to this pool's internals. Nothing here is connected to the daemon
+// yet: pkg/sandboxd builds the Manager, and the pool is a node component a later slice
+// starts beside it. What is here is the thing those slices stand on — a bounded,
+// observable set of warm instances and a lease that cannot be handed out twice.
+//
+// Two limits are prerequisites of wiring it to a node, not gaps in the lease:
+//
+//   - H7. A paused member is treated as costing no RAM, and no member's disk or memory
+//     image is counted against the node. Both depend on the Filler really pausing the
+//     member and on the node measuring a member's disk; until SBX-062 supplies that, the
+//     pool's "paused is nearly free" is the design's claim, not something it verifies.
+//   - H8. Instance identity in this build is the sandbox ID: pkg/vminstance, the jailer's
+//     cgroup and the network namespace are all keyed by it, and a member has only a
+//     provisional ID until a lease rekeys it. There is no rekey path yet, so a real
+//     Adopter cannot be written until SBX-062 adds one. The Adopter seam is the shape that
+//     path must fill.
 package pool
 
 import (
@@ -236,6 +254,25 @@ type Discarder interface {
 	Discard(ctx context.Context, m Member) error
 }
 
+// Reserver asks the node whether it can spend the memory a fill is about to take, before
+// the fill runs, and returns the release to give back if the member never enters the pool.
+//
+// It is the pool's door to admission (pkg/sandbox's quota): without it a fill is invisible
+// until it completes, so a create admitted while the fill is in flight and the fill that
+// then finishes are promised the same memory. A Reserver that refuses leaves the hole
+// empty for the next pass, which is the correct answer for a node that cannot afford the
+// member: the pool degrades to smaller, not to overcommitted.
+//
+// Only the running tier is reserved: a paused member's memory is a file on disk, and a
+// node does not set aside RAM for a file.
+type Reserver interface {
+	// Reserve asks for the memory of one member of this key and tier. It returns a
+	// release to call if the member does not become a warm member the pool counts, or an
+	// error if the node cannot afford it. A nil release is a node that does not account
+	// for this reservation; it is the Reserver's to decide.
+	Reserve(ctx context.Context, key Key, tier Tier) (release func(), err error)
+}
+
 // Config configures a Pool. Every seam is required: a pool that cannot build, cannot
 // hand off or cannot free a member is a leak with a scheduler in front of it.
 type Config struct {
@@ -245,6 +282,12 @@ type Config struct {
 	Adopter Adopter
 	// Discarder frees a member the pool will not keep. Required.
 	Discarder Discarder
+
+	// Reserver asks admission whether the node can afford a fill before it runs. Nil
+	// means this pool is not part of a node's admission — it is used on its own, and its
+	// fills are not reserved. A daemon wiring the pool to its quota sets it, and then a
+	// fill that would not fit is skipped rather than overcommitting the node.
+	Reserver Reserver
 
 	// MaxFills is how many fills may run at once. Zero means DefaultMaxFills. It is
 	// the bound on refill: a pool drained by many claims at once does not start one
@@ -532,6 +575,48 @@ func (p *Pool) Keys() []Key {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]Key(nil), p.order...)
+}
+
+// HeldMemoryMB is the guest memory the pool is holding right now, which admission counts
+// against the node's memory (pkg/sandbox's WarmPool) so the pool and a create cannot both
+// be promised the same RAM.
+//
+// It counts the RUNNING tier and not the paused one, and that is the pool's whole cost
+// story rather than a shortcut: a paused member's memory is a file on disk, so it holds
+// no RAM and admits a create the node can actually serve — that is what lets a node keep
+// dozens of paused sandboxes in a fraction of the memory they would use running. A running
+// member is booted, so its guest memory is spent from the moment the pool fills the slot,
+// whether or not anyone has leased it. Counting paused members too would reserve memory
+// the node is not using and turn the tier that makes the pool cheap into the one that
+// makes it expensive to fill.
+//
+// A running member that is reserved but not yet committed — taken by a claim in progress —
+// is still counted. Without that, a create could be admitted against a node whose member
+// is mid-handoff, and be followed by the record that makes the same memory spent. The
+// member leaves this number when its reservation commits, at which point its record
+// carries it; until then it is the pool's to count, and the leasing create is credited for
+// it (pkg/sandbox admitLease). So there is no window where the memory is counted twice,
+// and none where it is counted zero times.
+func (p *Pool) HeldMemoryMB() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var total int64
+	for _, state := range p.pools {
+		for _, m := range state.running {
+			total += int64(m.Key.MemoryMB)
+		}
+	}
+	total += p.leases.ReservedMemoryMB()
+	return total
+}
+
+// ReservedMemoryMB is the guest memory of the members whose lease is reserved but whose
+// sandbox record is not written yet. Those members are in HeldMemoryMB — the pool is still
+// holding them — and they are the memory a leasing create is credited for, because it is
+// about to take that same memory over rather than ask the node for more. See
+// pkg/sandbox's admitLease for the order that makes this exact.
+func (p *Pool) ReservedMemoryMB() int64 {
+	return p.leases.ReservedMemoryMB()
 }
 
 // kick asks for a refill without blocking. The channel is buffered to one, so a burst

@@ -51,6 +51,13 @@ import (
 // and the loop below repeats; they are the same decision, so a node that refills by
 // hand and a node that refills on a timer cannot disagree about what full means.
 //
+// A fill is admitted before it runs: Config.Reserve asks the node whether it can spend
+// the memory the member will occupy, and a pool the node cannot afford is left short
+// rather than overcommitted. That is what closes the window H6 named — a create admitted
+// while a fill was in flight, followed by the fill finishing and spending the same memory.
+// A pool with no Reserve configured (one used on its own, outside a node's admission) does
+// not reserve, which is the configuration saying so rather than the code assuming it.
+//
 // The pass is serialized against another pass (refillMu), so it is safe to call from a
 // single reader loop and from start at once. Within a pass, fills run concurrently up to
 // Config.MaxFills, which is the bound: a drained node builds a few members at a time
@@ -85,10 +92,11 @@ func (p *Pool) Refill(ctx context.Context) (built int, failed int, err error) {
 	// cancellation from either blocking a worker on a send nobody reads or returning
 	// before a fill that already started has finished.
 	type result struct {
-		member Member
-		key    Key
-		tier   Tier
-		err    error
+		member  Member
+		key     Key
+		tier    Tier
+		release func()
+		err     error
 	}
 	work := make(chan hole)
 	results := make(chan result, workers)
@@ -99,8 +107,8 @@ func (p *Pool) Refill(ctx context.Context) (built int, failed int, err error) {
 		go func() {
 			defer wg.Done()
 			for h := range work {
-				member, ferr := p.fill(ctx, h.key, h.tier)
-				results <- result{member: member, key: h.key, tier: h.tier, err: ferr}
+				member, release, ferr := p.fillReserved(ctx, h.key, h.tier)
+				results <- result{member: member, key: h.key, tier: h.tier, release: release, err: ferr}
 			}
 		}()
 	}
@@ -141,7 +149,12 @@ func (p *Pool) Refill(ctx context.Context) (built int, failed int, err error) {
 		// the pool filled up is discarded rather than silently kept. If that discard
 		// fails it is not counted as built: the slot is a hole and the member is a leak
 		// the caller must hear about, so it is reported as a failure rather than swallowed.
+		// Either way the fill's reservation is released: the pool never counts this
+		// member, so nothing else will.
 		if !p.admit(r.key, r.tier, r.member) {
+			if r.release != nil {
+				r.release()
+			}
 			if derr := p.discard(ctx, r.member); derr != nil {
 				failed++
 			}
@@ -181,6 +194,34 @@ func (p *Pool) holesFor(key Key) []hole {
 	}
 	p.mu.Unlock()
 	return holes
+}
+
+// fillReserved admits one fill before it runs and returns the release for the caller to
+// settle once it knows the member's fate.
+//
+// Reserve runs first, so a node that cannot afford the member never starts its boot. The
+// release is called by the collector when the member is discarded (it never entered the
+// pool, so the pool does not count it) and is dropped when the member is admitted (the
+// pool's own count takes over, and keeping the reservation would count it twice).
+func (p *Pool) fillReserved(ctx context.Context, key Key, tier Tier) (Member, func(), error) {
+	release := func() {}
+	if p.cfg.Reserver != nil {
+		var err error
+		release, err = p.cfg.Reserver.Reserve(ctx, key, tier)
+		if err != nil {
+			return Member{}, nil, fmt.Errorf("pool: the node cannot afford a %s member for %s: %w", tier, key, err)
+		}
+		if release == nil {
+			release = func() {}
+		}
+	}
+
+	member, err := p.fill(ctx, key, tier)
+	if err != nil {
+		release()
+		return Member{}, nil, err
+	}
+	return member, release, nil
 }
 
 // fill builds one member. The concurrency bound is the worker count in Refill, not a
