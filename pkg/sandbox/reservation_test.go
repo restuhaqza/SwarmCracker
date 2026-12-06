@@ -25,29 +25,54 @@ import (
 // the pooled node refuses it, and the refusal says which part is the pool's.
 
 // countingPool is a WarmPool whose memory a test sets, so admission is tested without a
-// real pool (which would need a Filler, an Adopter and a Discarder).
+// real pool (which would need a Filler, an Adopter and a Discarder). idle is what the pool
+// holds unclaimed; reserved is a member already taken by a claim but not yet recorded,
+// which the pool still counts. HeldMemoryMB is their sum, exactly as the real pool's is.
 type countingPool struct {
-	mu  sync.Mutex
-	mib int64
+	mu       sync.Mutex
+	idle     int64
+	reserved int64
 }
 
 func (p *countingPool) HeldMemoryMB() int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.mib
+	return p.idle + p.reserved
 }
 
+func (p *countingPool) ReservedMemoryMB() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reserved
+}
+
+// set makes the pool hold mib of idle members and nothing in flight.
 func (p *countingPool) set(mib int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.mib = mib
+	p.idle = mib
+	p.reserved = 0
+}
+
+// reserve moves mib of the pool's memory out of the idle set and into a claim that is not
+// yet recorded: the member is taken, but the pool still holds it, which is the real pool's
+// behaviour between Reserve and Commit.
+func (p *countingPool) reserve(mib int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if mib > p.idle {
+		p.idle = 0
+	} else {
+		p.idle -= mib
+	}
+	p.reserved = mib
 }
 
 // TestWarmPoolMemoryIsCountedAgainstTheNode is the fix: a create that would fit an empty
 // node is refused when the pool is holding the memory, and refused for the pool's reason.
 func TestWarmPoolMemoryIsCountedAgainstTheNode(t *testing.T) {
 	// The fixture's sandboxes are 256 MiB each and the node's limit below is 512 MiB.
-	pool := &countingPool{mib: 256}
+	pool := &countingPool{idle: 256}
 	f := newFixtureWith(t, func(cfg *Config) {
 		cfg.Quota.MemoryMB = 512
 		cfg.WarmPool = pool
@@ -81,6 +106,73 @@ func TestWarmPoolMemoryIsCountedAgainstTheNode(t *testing.T) {
 	assert.Equal(t, int64(256), pool.HeldMemoryMB())
 }
 
+// TestALeaseFitsWhenTheRunningTierUsesTheWholeBudget is H5's permanent-refusal case, and
+// the one the two comments used to disagree about. The pool holds 512 MiB of running
+// members on a 512 MiB node, and a create is about to lease one of them: it is asking for
+// memory the pool has already spent and will hand over, not for new memory. It must fit.
+//
+// Counting the member twice — the pool's copy plus the sandbox's — would refuse this until
+// the pool were drained, which it can only do by leasing the member this create is
+// waiting for. That is a permanent refusal dressed as a transient one, and the refusal
+// would tell the caller to wait for a claim that cannot happen.
+func TestALeaseFitsWhenTheRunningTierUsesTheWholeBudget(t *testing.T) {
+	pool := &countingPool{idle: 512}
+	f := newFixtureWith(t, func(cfg *Config) {
+		cfg.Quota.MemoryMB = 512
+		cfg.WarmPool = pool
+	})
+
+	// No reservation yet: a fresh boot does not fit, because the pool holds the budget.
+	require.Error(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 256}, "a"),
+		"a boot that needs new memory cannot fit a node the pool fills")
+
+	// The claim on a 256 MiB running member is in flight: the pool still counts it, and
+	// the create leasing it is credited that exact memory.
+	pool.reserve(256)
+	require.NoError(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 256}, "a"),
+		"the lease takes memory the pool already spent, so it needs no headroom for a second copy")
+
+	// The credit is capped at the sandbox's own size: leasing a 1 GiB member's memory for
+	// a 256 MiB sandbox still leaves the 768 MiB the pool holds for the bigger member.
+	pool.reserve(1024)
+	require.Error(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 256}, "a"),
+		"a credit larger than the sandbox is capped, so the member's extra memory is still counted")
+}
+
+// TestAReservationInFlightIsStillCounted is H5's under-count half: the pool must keep
+// counting a member whose claim is reserved but whose record is not written yet. Otherwise
+// a create admitted in that window would be followed by a record that spends the same
+// memory, and the node would be overcommitted by exactly one member.
+func TestAReservationInFlightIsStillCounted(t *testing.T) {
+	pool := &countingPool{idle: 512}
+	f := newFixtureWith(t, func(cfg *Config) {
+		cfg.Quota.MemoryMB = 512
+		cfg.WarmPool = pool
+	})
+	held, err := f.manager.heldNow()
+	require.NoError(t, err)
+	assert.Equal(t, int64(512), held.memoryMB, "an idle running member is counted")
+
+	// Its claim is in flight and no record exists yet: the member is out of the idle set
+	// but still the pool's, so the total does not dip. A pool that dropped it here would
+	// let a create be admitted against memory that is already spent.
+	before := held.memoryMB
+	pool.reserve(512)
+	held, err = f.manager.heldNow()
+	require.NoError(t, err)
+	assert.Equal(t, before, held.memoryMB, "a reserved member is still counted until its record takes over")
+	assert.Equal(t, int64(512), held.warmMB, "and the pool is still the one holding it")
+
+	// A create that is not this lease cannot spend that memory as if it were free: the
+	// whole budget is the pool's, and only the leasing create is credited for it.
+	tmpl, err := f.manager.resolveTemplate(context.Background(), "base")
+	require.NoError(t, err)
+	require.Error(t, f.manager.admit(tmpl, sandboxSize{vcpus: 1, memoryMB: 256}, "a"))
+
+	// While the leasing create is admitted, because it is taking the memory over.
+	require.NoError(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 512}, "a"))
+}
+
 // TestTheSameNodeWithoutAPoolAdmitsTheCreate is the control: the difference above is the
 // pool and nothing else. Without it, the identical sequence admits both sandboxes.
 func TestTheSameNodeWithoutAPoolAdmitsTheCreate(t *testing.T) {
@@ -102,7 +194,7 @@ func TestTheSameNodeWithoutAPoolAdmitsTheCreate(t *testing.T) {
 // member that is gone. This is the other half of "counted once" — the pool stops counting
 // a member the moment it stops holding it.
 func TestWarmPoolMemoryIsFreedWhenTheMemberIsLeased(t *testing.T) {
-	pool := &countingPool{mib: 512}
+	pool := &countingPool{idle: 512}
 	f := newFixtureWith(t, func(cfg *Config) {
 		cfg.Quota.MemoryMB = 512
 		cfg.WarmPool = pool
@@ -198,7 +290,7 @@ func TestTheRefusalSaysWhenThePoolIsHoldingTheNode(t *testing.T) {
 // and then the clone's admission against it. A fork that fits an unpolled node and does
 // not fit the same node with a warm pool is the double-booking, seen through the clone.
 func TestAForkIsAdmittedAgainstThePoolToo(t *testing.T) {
-	pool := &countingPool{mib: 512}
+	pool := &countingPool{idle: 512}
 	f := newFixtureWith(t, func(cfg *Config) {
 		cfg.Quota.MemoryMB = 512
 		cfg.WarmPool = pool

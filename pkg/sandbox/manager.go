@@ -195,13 +195,18 @@ type Config struct {
 }
 
 // WarmPool is the part of a warm pool that admission needs: the guest memory its members
-// hold as RAM right now. Paused members hold none (their memory is a file on disk), so a
-// node can keep a large paused tier and still admit the sandboxes it has memory for.
-// See Config.WarmPool.
+// hold as RAM right now, and the memory of a member a claim is about to hand out. Paused
+// members hold no RAM (their memory is a file on disk), so a node can keep a large paused
+// tier and still admit the sandboxes it has memory for. See Config.WarmPool.
 type WarmPool interface {
 	// HeldMemoryMB is the guest memory the pool holds as RAM at this instant: every
-	// running member, in every declared pool.
+	// running member, in every declared pool, including one whose lease is reserved but
+	// not yet recorded.
 	HeldMemoryMB() int64
+	// ReservedMemoryMB is the memory of the members whose lease is reserved but whose
+	// sandbox record is not written yet — the members a leasing create may be credited
+	// for, because the pool is still counting them and the record will count them next.
+	ReservedMemoryMB() int64
 }
 
 // Manager creates, runs and removes sandboxes on one node. It is safe for

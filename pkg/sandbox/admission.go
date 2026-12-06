@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/restuhaqza/swarmcracker/pkg/sandbox/pool"
 )
 
 // Admission: what the node will let a create have, decided before it has given it
@@ -259,10 +261,19 @@ func (e *QuotaError) Unwrap() error { return ErrQuota }
 // spent before any create asks for anything. Keeping the two apart in the struct is what
 // lets a refusal say how much of the node the pool is holding, instead of blaming the
 // caller for a number the pool produced.
+//
+// creditMB is the memory this particular admission is allowed to *reuse* rather than
+// find afresh: the memory of a warm member the create is about to lease. The pool
+// already counted that member (it is warm, so it is in warmMB); the create's sandbox
+// will count it again once its record is written. Without the credit, the one sandbox
+// that is merely moving memory from the pool's column to its own would have to fit
+// twice, and a node whose running tier used the whole budget could never lease any of
+// it — a permanent refusal dressed as a transient one. See admitLease.
 type held struct {
 	owners    map[string]int
 	memoryMB  int64
 	warmMB    int64
+	creditMB  int64
 	diskBytes int64
 }
 
@@ -290,13 +301,11 @@ func (m *Manager) heldNow() (held, error) {
 	}
 
 	// The pool's memory is counted on top of the sandboxes', because it is memory the
-	// node has already given to a booted VM that nobody has leased yet. A claim that
-	// takes a member moves that memory from the pool's column to the sandbox's at the
-	// next measurement, so it is counted exactly once — by the pool before the lease,
-	// by the record after it. The transient is a member already leased and still listed
-	// as warm inside one Claim; HeldMemoryMB is what makes that window the pool's to get
-	// right, and the sandbox's record is written before the member leaves the pool's
-	// accounting. A paused member contributes nothing, because its memory is on disk.
+	// node has already given to a booted VM that nobody has leased yet. A member is in
+	// this number from the moment a fill admits it until its reservation commits, at which
+	// point its sandbox record carries it; see HeldMemoryMB and the lease credit in
+	// admitLease, which is how the handoff is counted once rather than twice or never. A
+	// paused member contributes nothing, because its memory is on disk.
 	if m.cfg.WarmPool != nil {
 		h.warmMB = m.cfg.WarmPool.HeldMemoryMB()
 		h.memoryMB += h.warmMB
@@ -417,6 +426,91 @@ func (m *Manager) admit(tmpl template, size sandboxSize, owner string) error {
 	return m.admitOne(current, size, reservation, owner)
 }
 
+// admitLease decides whether a create that is about to LEASE a warm member of size fits,
+// rather than one that is about to boot a fresh VM. It is admit with one difference: the
+// member's memory is already counted — it is warm, so it is in the pool's share — and the
+// sandbox is about to take that same memory over, so it is credited rather than asked
+// for twice.
+//
+// # The order this makes true
+//
+// The pool takes a member before the sandbox is recorded, not after. That order is what
+// the pool's ledger requires: Reserve holds the instance and the sandbox ID against a
+// racing claim, and it must run while the member is already out of the pool, or two
+// claims could reserve the same member. The record is written second, when the Adopter's
+// create completes.
+//
+// The only window where a member could be counted twice is between the take and the
+// record write, and there is no window where it is counted zero times: the pool counts
+// both idle members and uncommitted reservations (HeldMemoryMB), so a member in that
+// window is still in the pool's number. Counting it twice would be the unsafe direction,
+// so the pool drops a member from its number when the reservation commits; until then it
+// is the pool's, and the create that is leasing it is credited for it here, which is why
+// a pool that fills the node's budget can still hand its members out.
+func (m *Manager) admitLease(size sandboxSize, owner string) error {
+	current, err := m.heldNow()
+	if err != nil {
+		return err
+	}
+	// The credit is exactly the member memory the pool is counting but the sandbox's
+	// record will not cover until it is written: the reservations in flight for this
+	// claim. It is read from the pool rather than passed in, so a lease admitted here is
+	// credited for what the pool really holds, not for a number the caller computed.
+	credit := int64(0)
+	if m.cfg.WarmPool != nil {
+		credit = m.cfg.WarmPool.ReservedMemoryMB()
+	}
+	// A credit never exceeds this sandbox's own size: a create that asked for a smaller
+	// sandbox than the member it leased is still charged for the sandbox it asked for, and
+	// the pool's number for the larger member is the pool's to settle.
+	if credit > int64(size.memoryMB) {
+		credit = int64(size.memoryMB)
+	}
+	current.creditMB = credit
+	// A lease copies no disk the node has not already made: the member's disk exists.
+	return m.admitOne(current, size, 0, owner)
+}
+
+// admitWarmFill decides whether the node can afford one warm running member of this key
+// before the pool builds it: the pool's Reserver, so a fill is admitted exactly as a
+// create is and cannot be the thing that fills a node another create was already promised.
+//
+// Only the running tier is charged, for the same reason the pool only reports the running
+// tier: a paused member's memory is a file on disk. A member of the running tier is guest
+// memory spent from the moment it boots, whether or not anyone has leased it yet, so it is
+// admitted against the node's memory here and by nothing else later.
+//
+// The owner is empty deliberately. A warm member belongs to nobody: it has no owner until
+// a lease gives it one, so it must not consume one owner's share of sandboxes. It is the
+// node's memory that the fill spends, and that is the only limit it is held to.
+func (m *Manager) admitWarmFill(key pool.Key, tier pool.Tier) error {
+	if tier != pool.TierRunning {
+		return nil
+	}
+	return m.admitWarmMemory(int64(key.MemoryMB))
+}
+
+// admitWarmMemory is the memory check for one warm running member, without an owner's
+// share and without a disk: the member's disk is the template's copy the pool has already
+// made, not a new one this fill creates.
+func (m *Manager) admitWarmMemory(memoryMB int64) error {
+	current, err := m.heldNow()
+	if err != nil {
+		return err
+	}
+	quota := m.cfg.Quota
+	if total := current.memoryMB + memoryMB - current.creditMB; total > int64(quota.MemoryMB) {
+		return m.refuse(QuotaError{
+			Resource:  QuotaResourceNodeMemoryMB,
+			Limit:     int64(quota.MemoryMB),
+			Used:      current.memoryMB,
+			Requested: memoryMB,
+			Warm:      current.warmMB,
+		})
+	}
+	return nil
+}
+
 // admitClones decides whether count clones of one image fit, before any of them exists.
 //
 // A clone is admitted like any other sandbox, and the numbers come from the image it
@@ -475,12 +569,12 @@ func (m *Manager) admitOne(current held, size sandboxSize, reservation int64, ow
 		})
 	}
 
-	if memory := current.memoryMB + int64(size.memoryMB); memory > int64(quota.MemoryMB) {
+	if memory := current.memoryMB + int64(size.memoryMB) - current.creditMB; memory > int64(quota.MemoryMB) {
 		return m.refuse(QuotaError{
 			Resource:  QuotaResourceNodeMemoryMB,
 			Limit:     int64(quota.MemoryMB),
 			Used:      current.memoryMB,
-			Requested: int64(size.memoryMB),
+			Requested: int64(size.memoryMB) - current.creditMB,
 			// The pool's share is reported so a refusal caused by warm members reads as
 			// the pool holding the node, not as the caller asking for too much: a caller
 			// that could see only its own sandboxes would retry a request that will never

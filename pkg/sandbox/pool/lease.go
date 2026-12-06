@@ -64,6 +64,11 @@ type Ledger struct {
 	mu         sync.Mutex
 	bySandbox  map[string]Lease
 	byInstance map[string]string // instance ID -> the sandbox that holds it
+	// reserved marks the sandboxes whose lease is reserved but not yet committed. A
+	// reservation's instance memory is still counted by the pool (see Pool.HeldMemoryMB)
+	// until the sandbox's own record takes it over, and a claim that is about to lease it
+	// is credited for it, so the memory is counted exactly once across the handoff.
+	reserved map[string]Member
 }
 
 // NewLedger returns an empty ledger.
@@ -71,6 +76,7 @@ func NewLedger() *Ledger {
 	return &Ledger{
 		bySandbox:  map[string]Lease{},
 		byInstance: map[string]string{},
+		reserved:   map[string]Member{},
 	}
 }
 
@@ -100,6 +106,7 @@ func (l *Ledger) Reserve(m Member, req ClaimRequest) error {
 	// Record it now; the member is replaced by the adopted one at Commit.
 	l.bySandbox[sandbox] = Lease{Member: m, Request: req}
 	l.byInstance[m.InstanceID] = sandbox
+	l.reserved[sandbox] = m
 	return nil
 }
 
@@ -137,6 +144,7 @@ func (l *Ledger) Commit(sandbox string, lease Lease) error {
 
 	l.bySandbox[sandbox] = lease
 	l.byInstance[lease.Member.InstanceID] = sandbox
+	delete(l.reserved, sandbox)
 	return nil
 }
 
@@ -159,10 +167,31 @@ func (l *Ledger) Release(sandbox, instance string) bool {
 		return false
 	}
 	delete(l.bySandbox, sandbox)
+	delete(l.reserved, sandbox)
 	if lease.Member.InstanceID != "" && l.byInstance[lease.Member.InstanceID] == sandbox {
 		delete(l.byInstance, lease.Member.InstanceID)
 	}
 	return true
+}
+
+// ReservedMemoryMB is the guest memory of the members whose lease is reserved but whose
+// sandbox record is not written yet, and whose memory the pool therefore still counts.
+//
+// It counts only the running tier, for the same reason HeldMemoryMB does: a paused member
+// holds a memory image on disk and no RAM, so a claim on one reserves nothing the node has
+// to set aside. Counting a paused reservation here would inflate the pool's number by
+// memory nobody is using and refuse creates the node could serve — the exact over-reserve
+// the paused tier exists to avoid.
+func (l *Ledger) ReservedMemoryMB() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var total int64
+	for _, m := range l.reserved {
+		if m.Tier == TierRunning {
+			total += int64(m.Key.MemoryMB)
+		}
+	}
+	return total
 }
 
 // Lookup returns the lease a sandbox holds, if it holds one. It is how a caller asks
