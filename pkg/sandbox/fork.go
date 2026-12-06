@@ -48,6 +48,17 @@ import (
 type Snapshotter interface {
 	CreateSnapshot(ctx context.Context, instanceID, socketPath string, opts snapshot.CreateOptions) (*snapshot.SnapshotInfo, error)
 	DeleteSnapshot(ctx context.Context, snapshotID string) error
+
+	// Pause and Resume are the VM's run state, which a warm pool's idle policy drives:
+	// pause an idle sandbox's VM so it stops burning CPU, resume it when anything touches
+	// the sandbox. They are on the same seam as the images because they are the same
+	// object — a Firecracker API call over the instance's socket — and because a pool that
+	// pauses a VM has to be able to prove it can resume it again.
+	Pause(ctx context.Context, socketPath string) error
+	Resume(ctx context.Context, socketPath string) error
+	// Paused reports the VM's run state, so a caller that finds an instance after a restart
+	// learns whether it is paused instead of assuming it.
+	Paused(ctx context.Context, socketPath string) (bool, error)
 }
 
 // checkpointsAvailable refuses a checkpoint or fork on a node that has no checkpoint

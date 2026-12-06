@@ -1285,6 +1285,40 @@ func (m *Manager) enforceMaxSnapshots(serviceID string) {
 
 // --- Firecracker API calls ---
 
+// Pause stops a running VM's vCPUs through PATCH /vm (Firecracker v1.14.0+), leaving its
+// memory resident and its devices untouched. It is the counterpart of Resume and the
+// primitive a warm pool's idle policy is built on; CreateSnapshot uses the same call, so
+// there is one implementation of "pause this VM" rather than two that could drift.
+//
+// It does not stop the VMM process and does not free the guest's memory: a paused VM still
+// holds everything it held while running. Freeing that is a snapshot's job, not a pause's.
+func (m *Manager) Pause(ctx context.Context, socketPath string) error {
+	return pauseVM(ctx, socketPath)
+}
+
+// Resume restarts a paused VM's vCPUs through PATCH /vm (Firecracker v1.14.0+).
+//
+// It is idempotent at the Firecracker API: resuming a VM that is already running succeeds
+// and changes nothing, so a caller that is unsure whether its pause landed can resume
+// unconditionally rather than guess. Resuming a VM that never existed fails, which is the
+// one case worth an error.
+func (m *Manager) Resume(ctx context.Context, socketPath string) error {
+	return resumeVM(ctx, socketPath)
+}
+
+// Paused reports whether the VM behind socketPath is paused, by reading the instance
+// state from GET /vm. It exists so a caller that finds a VM — after a restart, or from a
+// record another process wrote — can learn its state instead of assuming one: treating a
+// running VM as paused wastes a resume, and treating a paused one as running means an
+// operation blocks until something wakes it.
+func (m *Manager) Paused(ctx context.Context, socketPath string) (bool, error) {
+	state, err := readVMState(ctx, socketPath)
+	if err != nil {
+		return false, err
+	}
+	return state == "Paused", nil
+}
+
 // pauseVM pauses the VM via PATCH /vm endpoint (Firecracker v1.14.0+).
 func pauseVM(ctx context.Context, socketPath string) error {
 	payload := map[string]interface{}{
@@ -1406,6 +1440,40 @@ func putFirecrackerAPI(ctx context.Context, socketPath, apiPath string, payload 
 	}
 
 	return nil
+}
+
+// readVMState reads a VM's instance state from GET /vm. Firecracker answers with the
+// instance's full configuration, of which "state" is what a pause policy needs.
+func readVMState(ctx context.Context, socketPath string) (string, error) {
+	client := firecrackerClientFactory(socketPath, 30*time.Second)
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/vm", nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create request: %w", err)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("API request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("unexpected status %d for /vm: %s", resp.StatusCode, string(respBody))
+	}
+
+	var vm struct {
+		State string `json:"state"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&vm); err != nil {
+		return "", fmt.Errorf("decode /vm: %w", err)
+	}
+	if vm.State == "" {
+		return "", fmt.Errorf("the VM answered /vm with no state")
+	}
+	return vm.State, nil
 }
 
 // patchFirecrackerAPI sends a PATCH request to the Firecracker API over a Unix socket.

@@ -45,6 +45,11 @@ type fakeSnapshots struct {
 	// deleteErr refuses the removal of the snapshot's own record: the working copy a
 	// published checkpoint tries to forget.
 	deleteErr error
+	// paused is the VM state the fake reports, and the two slices are the sockets it was
+	// asked to pause or resume — the order a caller drove them in.
+	paused    bool
+	pausedAt  []string
+	resumedAt []string
 }
 
 func (f *fakeSnapshots) CreateSnapshot(_ context.Context, instanceID, socketPath string, opts snapshot.CreateOptions) (*snapshot.SnapshotInfo, error) {
@@ -104,6 +109,33 @@ func (f *fakeSnapshots) DeleteSnapshot(_ context.Context, id string) error {
 		return f.deleteErr
 	}
 	return os.RemoveAll(filepath.Join(f.dir, id))
+}
+
+// The run-state half of the seam. A fake has no VM, so it records what it was asked to do
+// and reports the state a test set, which is all a caller can observe anyway.
+func (f *fakeSnapshots) Pause(_ context.Context, socketPath string) error {
+	f.pausedAt = append(f.pausedAt, socketPath)
+	if f.err != nil {
+		return f.err
+	}
+	f.paused = true
+	return nil
+}
+
+func (f *fakeSnapshots) Resume(_ context.Context, socketPath string) error {
+	f.resumedAt = append(f.resumedAt, socketPath)
+	if f.err != nil {
+		return f.err
+	}
+	f.paused = false
+	return nil
+}
+
+func (f *fakeSnapshots) Paused(_ context.Context, _ string) (bool, error) {
+	if f.err != nil {
+		return false, f.err
+	}
+	return f.paused, nil
 }
 
 // forkNetwork is the node's sandbox networking as a test sees it: every sandbox gets a
