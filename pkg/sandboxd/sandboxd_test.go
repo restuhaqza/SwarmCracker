@@ -46,6 +46,12 @@ func (fakeSnapshotter) CreateSnapshot(context.Context, string, string, snapshot.
 
 func (fakeSnapshotter) DeleteSnapshot(context.Context, string) error { return nil }
 
+func (fakeSnapshotter) Pause(context.Context, string) error  { return nil }
+func (fakeSnapshotter) Resume(context.Context, string) error { return nil }
+func (fakeSnapshotter) Paused(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 // TestCheckpointsAreAllOrNothing pins the refusal: a node with one or two of the three
 // stores is not a node with checkpoints, and it must say which piece it is missing rather
 // than start and half-write an image.

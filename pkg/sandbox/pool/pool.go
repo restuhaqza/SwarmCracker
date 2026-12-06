@@ -178,6 +178,10 @@ type Member struct {
 	// Disk is the member's own root filesystem. A paused member's disk is the one its
 	// snapshot will resume onto.
 	Disk string
+	// JailRoot is the jail directory the member's VM runs in, when it runs in one. It is
+	// recorded because the jailer's layout, not the pool's, and a sandbox record must not
+	// re-derive it.
+	JailRoot string
 }
 
 // ClaimRequest is what a caller asks the pool for: the pool to take from, the tier it
