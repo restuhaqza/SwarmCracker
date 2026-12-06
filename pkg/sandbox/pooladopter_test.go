@@ -3,6 +3,8 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -334,6 +336,10 @@ func TestRemovingALeasedSandboxStopsTheSlotInstance(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { stopVMM = original })
+	// The stub does not really kill anything, so the registry has to be told the process
+	// is gone: teardown now reaches the instance record by the instance's own ID, and its
+	// own guard refuses to free an instance it still believes is running.
+	f.instances.alive = func(int) bool { return false }
 
 	freed, err := f.manager.Remove(context.Background(), "sbx-leased")
 	require.NoError(t, err)
@@ -343,4 +349,69 @@ func TestRemovingALeasedSandboxStopsTheSlotInstance(t *testing.T) {
 	_, found, err := f.store.Get("sbx-leased")
 	require.NoError(t, err)
 	assert.False(t, found, "and its record is gone")
+}
+
+// TestRemovingALeasedSandboxFreesTheSlotResources is the other half of the teardown, and
+// the half that is easy to get wrong: stopping the VMM is only step one. The namespace,
+// the cgroup and the instance record are all named after the ID the member was *booted*
+// with, and every one of those operations treats "nothing there" as success. So a teardown
+// that derived those names from the sandbox ID would report a clean removal while the real
+// namespace (with its tap0, /30 and nftables table), the real cgroup and the real instance
+// record stayed alive — with the sandbox record deleted, nothing would name them again.
+//
+// Each assertion here fails on a teardown that uses rec.ID for the three: the fake network
+// records the ID it was asked to detach, the cgroup is charted and reported in Freed, and
+// the registry is checked afterwards.
+func TestRemovingALeasedSandboxFreesTheSlotResources(t *testing.T) {
+	f := newFixture(t)
+	member := leasedMember(t)
+	seedPoolInstance(t, f, member)
+
+	_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, pool.ClaimRequest{
+		Key: member.Key, SandboxID: "sbx-leased",
+	})
+	require.NoError(t, err)
+
+	original := stopVMM
+	stopVMM = func(int, time.Duration) error { return nil }
+	t.Cleanup(func() { stopVMM = original })
+	// The stub does not really kill anything, so the registry must be told the process is
+	// gone or its own teardown refuses to free a "live" instance.
+	f.instances.alive = func(int) bool { return false }
+
+	// A cgroup tree this test owns, with the instance's cgroup in it and nothing under the
+	// sandbox's ID.
+	tree := t.TempDir()
+	previousBase := cgroupBase
+	cgroupBase = tree
+	t.Cleanup(func() { cgroupBase = previousBase })
+	slotCgroup := filepath.Join(tree, f.manager.cfg.ParentCgroup, "slot-1")
+	require.NoError(t, os.MkdirAll(slotCgroup, 0o755))
+
+	freed, err := f.manager.Remove(context.Background(), "sbx-leased")
+	require.NoError(t, err)
+
+	// 1. The network is detached under the ID whose namespace exists.
+	assert.Equal(t, []string{"slot-1"}, f.network.detached,
+		"Detach is called with the instance ID; sbx-<sandbox id> never existed")
+	assert.Equal(t, "/var/run/netns/sbx-slot-1", freed.NetNS)
+
+	// 2. The cgroup removed is the instance's. The tree is moved somewhere writable and a
+	// directory is created under the slot's name — nothing exists under the sandbox's —
+	// so the assertion is about the directory a teardown really deleted, not a string it
+	// computed.
+	assert.Equal(t, slotCgroup, freed.Cgroup, "the cgroup removed is the one the jailer made for the slot")
+	_, statErr := os.Stat(filepath.Join(cgroupBase, f.manager.cfg.ParentCgroup, "sbx-leased"))
+	assert.True(t, os.IsNotExist(statErr), "and nothing was ever created under the sandbox ID")
+
+	// 3. The instance record is gone, so the registry does not keep a stale pointer.
+	_, found, err := f.instances.Peek("slot-1")
+	require.NoError(t, err)
+	assert.False(t, found, "the instance record is released")
+	assert.True(t, freed.InstanceRecord)
+
+	// And the sandbox's own record, which is keyed by its ID, is deleted as usual.
+	_, found, err = f.store.Get("sbx-leased")
+	require.NoError(t, err)
+	assert.False(t, found)
 }

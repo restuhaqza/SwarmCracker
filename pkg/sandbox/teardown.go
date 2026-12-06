@@ -44,12 +44,16 @@ const (
 	// concurrent removals observed the gap. It is short because it is a wait for the
 	// kernel to finish tidying, not for a process to die.
 	cgroupReleaseGrace = 2 * time.Second
-
-	// cgroupBase is the cgroup v2 hierarchy the jailer creates an instance's cgroup
-	// under (snapshot.JailedLauncher's jailedCgroupBase). It is the node's one
-	// hierarchy, not configuration.
-	cgroupBase = "/sys/fs/cgroup"
 )
+
+// cgroupBase is the cgroup v2 hierarchy the jailer creates an instance's cgroup under
+// (snapshot.JailedLauncher's jailedCgroupBase). It is the node's one hierarchy, not
+// configuration.
+//
+// It is a variable rather than a constant for the same reason stopVMM is: a unit test
+// cannot create /sys/fs/cgroup entries, so a test that has to prove *which* cgroup a
+// teardown removes has to be able to move the tree somewhere it can write.
+var cgroupBase = "/sys/fs/cgroup"
 
 // Freed is what one teardown took back, named resource by resource so a caller can
 // see that nothing was left. A field is empty when the sandbox never had that
@@ -243,7 +247,17 @@ func (m *Manager) stopVM(ctx context.Context, rec *Record, freed *Freed) error {
 		freed.JailRoot = rec.JailRoot
 	}
 
-	cgroup := m.cgroupPath(rec.ID)
+	// The cgroup and the namespace are named by the ID the instance was *booted* with,
+	// not the ID the sandbox has. They are the same for a sandbox this node built, and
+	// they differ for one leased from a pool — the member was booted and jailed under the
+	// pool slot's ID, and nothing renames a running VM. Deriving these names from rec.ID
+	// would remove paths that do not exist, and every one of these operations treats
+	// absence as success, so the teardown would report a clean removal while the real
+	// cgroup, namespace, /30 and nftables table stayed alive with nothing left to name
+	// them.
+	instanceID := rec.InstanceID()
+
+	cgroup := m.cgroupPath(instanceID)
 	removed, err := removeCgroup(cgroup)
 	if err != nil {
 		return fmt.Errorf("sandbox %s: remove its cgroup %s: %w", rec.ID, cgroup, err)
@@ -277,7 +291,7 @@ func (m *Manager) freeResidual(ctx context.Context, rec *Record, freed *Freed) e
 	// namespace is removing the tap, its addresses, its routes and the nftables
 	// policy in it — there is nothing else to delete. It is idempotent, so a
 	// teardown that found the namespace already gone is a success.
-	if err := m.cfg.Network.Detach(ctx, rec.ID); err != nil {
+	if err := m.cfg.Network.Detach(ctx, rec.InstanceID()); err != nil {
 		problems = append(problems, fmt.Errorf("sandbox %s: detach its network: %w", rec.ID, err))
 	} else if rec.NetNS != "" {
 		freed.NetNS, freed.TAP = rec.NetNS, rec.TAP
@@ -287,7 +301,7 @@ func (m *Manager) freeResidual(ctx context.Context, rec *Record, freed *Freed) e
 	// teardown is what frees them and then deletes the record. It refuses a live VM,
 	// which is why this runs after the process is gone.
 	if m.cfg.Instances != nil {
-		found, err := vminstance.Teardown(m.cfg.Instances, rec.ID, vminstance.Leftovers{})
+		found, err := vminstance.Teardown(m.cfg.Instances, rec.InstanceID(), vminstance.Leftovers{})
 		switch {
 		case err != nil:
 			problems = append(problems, fmt.Errorf("sandbox %s: release the instance record: %w", rec.ID, err))
