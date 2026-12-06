@@ -119,9 +119,15 @@ type fakeInstances struct {
 	records map[string]vminstance.Instance
 	alive   func(pid int) bool
 	readErr error
+	// writeErr refuses a Put, which is how a test reaches the case where the instance
+	// cannot be recorded: a database that went read-only, or a disk that filled.
+	writeErr error
 }
 
 func (f *fakeInstances) Put(inst vminstance.Instance) error {
+	if f.writeErr != nil {
+		return f.writeErr
+	}
 	if f.records == nil {
 		f.records = map[string]vminstance.Instance{}
 	}

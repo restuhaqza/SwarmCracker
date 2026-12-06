@@ -234,6 +234,15 @@ type Record struct {
 	// JailRoot is the jail directory the instance runs in. It is recorded because
 	// the jailer's layout, not this package's, and rm must not re-derive it.
 	JailRoot string `json:"jailRoot,omitempty"`
+	// PoolInstanceID is the registry ID of a VM this sandbox leased from a warm pool. It
+	// is empty for a sandbox the node built for itself, whose instance ID is its own ID;
+	// teardown reads InstanceID() rather than either field directly so both cases work.
+	//
+	// It is recorded because a lease does not rename the running instance: the member was
+	// booted and registered under the pool slot's ID before anyone owned it, so a teardown
+	// that assumed ID would look up nothing and leave the VMM running (see the pool
+	// package's H8 limit).
+	PoolInstanceID string `json:"instanceId,omitempty"`
 	// VsockPath is the host path of the vsock muxer the guest agent answers on: the
 	// one path that reaches a sandbox's guest from the node.
 	VsockPath string `json:"vsockPath,omitempty"`
@@ -306,6 +315,16 @@ func (e ExposedPort) Expired(now time.Time) bool {
 }
 
 // exposedPort looks up one exposure in a record.
+// InstanceID is the ID this sandbox's VM is registered under, or ID when the sandbox
+// built its own VM. A leased warm-pool member keeps the instance ID it was booted with,
+// so a teardown that assumed ID would look up nothing and leave the VMM running.
+func (r Record) InstanceID() string {
+	if r.PoolInstanceID != "" {
+		return r.PoolInstanceID
+	}
+	return r.ID
+}
+
 func (r Record) exposedPort(guestPort uint16) (ExposedPort, bool) {
 	for _, p := range r.Ports {
 		if p.GuestPort == guestPort {

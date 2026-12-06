@@ -203,7 +203,7 @@ func (m *Manager) free(ctx context.Context, rec *Record) (Freed, error) {
 // stopping it is nothing to do.
 func (m *Manager) stopVM(ctx context.Context, rec *Record, freed *Freed) error {
 	if m.cfg.Instances != nil {
-		inst, found, err := m.cfg.Instances.Peek(rec.ID)
+		inst, found, err := m.cfg.Instances.Peek(rec.InstanceID())
 		switch {
 		case err != nil:
 			return fmt.Errorf("sandbox %s: read the instance record: %w", rec.ID, err)
