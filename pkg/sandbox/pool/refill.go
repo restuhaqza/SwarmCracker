@@ -138,9 +138,13 @@ func (p *Pool) Refill(ctx context.Context) (built int, failed int, err error) {
 			continue
 		}
 		// The maximum is re-checked at admit, so a member that finished building after
-		// the pool filled up is discarded rather than silently kept.
+		// the pool filled up is discarded rather than silently kept. If that discard
+		// fails it is not counted as built: the slot is a hole and the member is a leak
+		// the caller must hear about, so it is reported as a failure rather than swallowed.
 		if !p.admit(r.key, r.tier, r.member) {
-			p.discard(ctx, r.member)
+			if derr := p.discard(ctx, r.member); derr != nil {
+				failed++
+			}
 			continue
 		}
 		built++

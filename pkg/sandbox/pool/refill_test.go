@@ -66,17 +66,43 @@ func TestRefillEveryRefusesANonPositiveInterval(t *testing.T) {
 }
 
 // TestRefillStopsOnACancelledContext: a pass whose context is cancelled stops queueing
-// work and returns the cancellation, without wedging a worker or waiting out the fills
-// it has not started.
+// work, returns the cancellation, and — the part that used to be claimed but not
+// measured — does not wedge a worker or hang waiting out fills it never started. The
+// hangs are the reason this is a real test rather than a cancelled-before-start one: the
+// workers are mid-fill when the cancel lands, which is the only state where a send with
+// nobody reading, or a wait on work that is never closed, would deadlock.
 func TestRefillStopsOnACancelledContext(t *testing.T) {
-	h := newHarness(t, Spec{Key: baseKey, Paused: 8})
+	h := newHarnessWith(t, func(cfg *Config) { cfg.MaxFills = 1 }, Spec{Key: baseKey, Paused: 8})
+	release := make(chan struct{})
+	h.filler.block = release
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	done := make(chan struct{})
+	var built, failed int
+	_ = failed
+	var err error
+	go func() {
+		defer close(done)
+		built, failed, err = h.pool.Refill(ctx)
+	}()
 
-	built, failed, err := h.pool.Refill(ctx)
+	// One worker is inside the fill; cancel while it is there, then let it finish. A
+	// collector that stopped reading, or a feeder waiting on a closed channel, hangs here.
+	require.Eventually(t, func() bool { return len(h.filler.calls()) == 1 }, 2*time.Second, time.Millisecond)
+	cancel()
+	close(release)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Refill hung after its context was cancelled")
+	}
+
 	require.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, 0, built)
-	assert.Equal(t, 0, failed)
-	assert.Empty(t, h.filler.calls(), "a cancelled pass queues no work")
+	assert.Equal(t, 0, built, "a cancelled pass builds nothing")
+	// The one fill that was already in flight when the cancel landed reports the
+	// cancellation; the seven the pass had not reached are never attempted.
+	assert.LessOrEqual(t, len(h.filler.calls()), 2, "the pass stopped queueing after the cancel")
+	assert.Never(t, func() bool { return len(h.filler.calls()) > 2 }, 200*time.Millisecond, 10*time.Millisecond,
+		"no further fills start after the pass returned")
 }

@@ -452,12 +452,16 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 	// different from the request's preference.
 	member.Tier = tier
 
-	// The ledger is what makes "no two leases on one instance" true no matter how the
-	// member got here: a filler that reused an instance ID, two pools over one template,
-	// an adopter retried after a partial failure. A conflict puts the member back where
-	// it came from — it is still warm, nothing was done to it — and refuses the claim.
+	// The ledger is what makes "no two leases on one instance" true whatever the member's
+	// history: a filler that reused an instance ID, two pools over one template, an
+	// adopter that rekeys. A member the ledger refuses is NOT put back in the pool — it
+	// would be taken again by the next claim (the stack is LIFO) and refuse that one too,
+	// so the pool would answer ErrEmpty for nobody and a caller would never fall back to
+	// a cold create. It is freed instead, which is the honest answer: this instance is
+	// not leaseable right now, and the node must not hold it warm.
 	if err := p.leases.Reserve(member, req); err != nil {
-		p.putBack(req.Key, member)
+		_ = p.discard(ctx, member)
+		p.kick()
 		return Lease{}, err
 	}
 
@@ -465,16 +469,16 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 	if err != nil {
 		// The member is out of the pool and not usable: free it, drop the reservation
 		// and refill the slot.
-		p.leases.Release(req.SandboxID)
-		p.discard(ctx, member)
+		p.leases.Release(req.SandboxID, member.InstanceID)
+		_ = p.discard(ctx, member)
 		p.kick()
 		return Lease{}, fmt.Errorf("pool: adopt a member for sandbox %q: %w", req.SandboxID, err)
 	}
 
 	lease := Lease{Member: adopted, Request: req, At: p.cfg.Now().UTC()}
 	if err := p.leases.Commit(req.SandboxID, lease); err != nil {
-		p.leases.Release(req.SandboxID)
-		p.discard(ctx, adopted)
+		p.leases.Release(req.SandboxID, member.InstanceID)
+		_ = p.discard(ctx, adopted)
 		p.kick()
 		return Lease{}, err
 	}
@@ -487,37 +491,23 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 // Release gives a lease back. The member is discarded, not returned to the pool: an
 // instance that served a sandbox carries that sandbox's writes on its disk and in its
 // memory, so it is not warm for the next caller — it is that caller's evidence. The
-// lease's keys are freed and the slot is refilled with a fresh member in the background.
+// slot is refilled with a fresh member in the background.
+//
+// Releasing a lease that is no longer live — already released, or superseded because the
+// sandbox ID was leased again — is refused with ErrStaleLease and frees nothing: the
+// instance belongs to whoever holds it now, and freeing it here would take it from them.
 func (p *Pool) Release(ctx context.Context, lease Lease) error {
-	p.leases.Release(lease.Request.SandboxID)
-	err := p.cfg.Discarder.Discard(ctx, lease.Member)
+	if !p.leases.Release(lease.Request.SandboxID, lease.Member.InstanceID) {
+		return fmt.Errorf("%w: sandbox %q does not hold instance %q", ErrStaleLease, lease.Request.SandboxID, lease.Member.InstanceID)
+	}
 	p.kick()
-	return err
+	return p.discard(ctx, lease.Member)
 }
 
 // Lease returns the lease a sandbox holds, if it still holds one. It is how a caller
 // checks whether an ID is a pool member without a second record of it anywhere.
 func (p *Pool) Lease(sandbox string) (Lease, bool) {
 	return p.leases.Lookup(sandbox)
-}
-
-// putBack returns a member a refused claim took out of its pool. It is only ever a
-// member nothing has been done to — the ledger refused before the Adopter ran — so it is
-// still as warm as when it was taken.
-func (p *Pool) putBack(key Key, m Member) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	state, ok := p.pools[key]
-	if !ok {
-		return
-	}
-	list := &state.paused
-	if m.Tier == TierRunning {
-		list = &state.running
-	}
-	if len(*list) < state.max[m.Tier] {
-		*list = append(*list, m)
-	}
 }
 
 // Available reports how many members each tier holds for a key right now. A key with
@@ -553,14 +543,25 @@ func (p *Pool) kick() {
 	}
 }
 
-// discard frees one member, reporting but not propagating a failure: a member that
-// cannot be freed is a leak the next pass or the node's own sweep will find, and it
-// must not turn a lease into a second error a caller has no way to act on.
-func (p *Pool) discard(ctx context.Context, m Member) {
+// discard frees one member. It runs on a context detached from the caller's, because the
+// commonest reason an Adopt fails is that the caller's context was cancelled, and freeing
+// the instance with the dead context would fail for exactly the reason it is needed —
+// leaking the VM, the netns and the disk. The caller's values are kept for logging, but
+// its cancellation is not inherited.
+//
+// It reports a failure to free. There is no sweeper that would find this instance later:
+// a member is dropped from the pool's accounting before it is discarded, so nothing else
+// names it, and the caller that asked for it is the only one who can retry.
+func (p *Pool) discard(ctx context.Context, m Member) error {
+	// WithoutCancel keeps the caller's values (trace ids, logger fields) and drops its
+	// deadline: the order of these calls is the point, so they are not merged.
+	ctx = context.WithoutCancel(ctx)
 	if err := p.cfg.Discarder.Discard(ctx, m); err != nil {
 		log.Warn().Err(err).
 			Str("member", m.ID).
 			Str("instance", m.InstanceID).
-			Msg("Could not free a warm pool member; it is a leak the node's own sweep will find")
+			Msg("Could not free a warm pool member; nothing else names it, so this is a leak until it is freed by hand")
+		return fmt.Errorf("pool: free member %q (instance %q): %w", m.ID, m.InstanceID, err)
 	}
+	return nil
 }

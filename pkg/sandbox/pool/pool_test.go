@@ -34,6 +34,9 @@ type fakeFiller struct {
 	// concurrency, when non-nil, is told +1 when a Fill enters the gate and -1 when it
 	// leaves, so a test measures real overlap rather than assuming it.
 	concurrency func(delta int64)
+	// delay holds each Fill for a while, so a test can make two operations that should be
+	// serialized overlap if they are not.
+	delay time.Duration
 	// seq makes member IDs unique without a clock.
 	seq atomic.Int64
 	// built counts every member this filler ever produced, including ones the pool
@@ -65,6 +68,9 @@ func (f *fakeFiller) Fill(ctx context.Context, key Key, tier Tier) (Member, erro
 			return Member{}, ctx.Err()
 		}
 	}
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
 	if fail != nil {
 		if err := fail(key, tier); err != nil {
 			return Member{}, err
@@ -89,11 +95,14 @@ func (f *fakeFiller) calls() []fillCall {
 }
 
 // fakeAdopter rekeys a member and records the adoption, and can be made to fail so a
-// test can check that a member whose adoption failed is freed rather than kept.
+// test can check that a member whose adoption failed is freed rather than kept. rekeyTo
+// makes it hand back an instance ID other than the one it was given, which is how a test
+// drives Commit's re-check.
 type fakeAdopter struct {
 	mu       sync.Mutex
 	adopted  []ClaimRequest
 	failWith error
+	rekeyTo  string
 }
 
 func (a *fakeAdopter) Adopt(_ context.Context, m Member, req ClaimRequest) (Member, error) {
@@ -105,19 +114,28 @@ func (a *fakeAdopter) Adopt(_ context.Context, m Member, req ClaimRequest) (Memb
 	a.adopted = append(a.adopted, req)
 	m.ID = req.SandboxID
 	m.Key = req.Key
+	if a.rekeyTo != "" {
+		m.InstanceID = a.rekeyTo
+	}
 	return m, nil
 }
 
 // fakeDiscarder records every member freed, so a test can prove nothing was leaked.
+// refuseCancelled makes it behave like a real discarder that dials the instance: it fails
+// on a cancelled context, which is how a test proves the pool hands it a live one.
 type fakeDiscarder struct {
-	mu       sync.Mutex
-	freed    []Member
-	failWith error
+	mu              sync.Mutex
+	freed           []Member
+	failWith        error
+	refuseCancelled bool
 }
 
-func (d *fakeDiscarder) Discard(_ context.Context, m Member) error {
+func (d *fakeDiscarder) Discard(ctx context.Context, m Member) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.refuseCancelled && ctx.Err() != nil {
+		return errors.New("discard refused: the context was already cancelled")
+	}
 	d.freed = append(d.freed, m)
 	return d.failWith
 }
@@ -323,6 +341,65 @@ func TestRefillNeverExceedsTheMaximum(t *testing.T) {
 	assert.Len(t, h.filler.calls(), 1)
 }
 
+// TestRefillDiscardsAMemberThatFinishedAfterThePoolFilled is the race the maximum exists
+// for, and the one a test of admit alone cannot see: refill decided it needed one member,
+// and by the time that member finished building the pool was full. Keeping it would grow
+// the pool past the operator's number; dropping it would leak the VM. It must be freed.
+func TestRefillDiscardsAMemberThatFinishedAfterThePoolFilled(t *testing.T) {
+	h := newHarness(t, Spec{Key: baseKey, Paused: 1})
+	gate := make(chan struct{})
+	h.filler.block = gate
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = h.pool.Refill(context.Background())
+	}()
+
+	// Wait until the pass is inside the fill, then put a member in the slot behind its
+	// back so the one it builds has nowhere to go. This appends directly rather than
+	// calling fill(), because fill() goes through the same gated fake filler and would
+	// park on the gate the worker is already parked on.
+	require.Eventually(t, func() bool { return len(h.filler.calls()) == 1 }, 2*time.Second, time.Millisecond)
+	h.pool.mu.Lock()
+	h.pool.pools[baseKey].paused = append(h.pool.pools[baseKey].paused, Member{
+		Key: baseKey, Tier: TierPaused, ID: "took-the-slot", InstanceID: "inst-slot",
+	})
+	h.pool.mu.Unlock()
+	close(gate)
+	<-done
+
+	assert.Equal(t, 1, h.pool.Available(baseKey)[TierPaused], "the pool never grows past its declared count")
+	freed := h.discarder.all()
+	require.Len(t, freed, 1, "the member that could not be kept is freed, not dropped")
+	assert.NotEmpty(t, freed[0].InstanceID)
+}
+
+// TestConcurrentRefillPassesDoNotOverfill is the refillMu guarantee: two passes that both
+// saw an empty pool must not each build a full set. Without the serialization both decide
+// the whole pool is holes and the filler is called twice over.
+func TestConcurrentRefillPassesDoNotOverfill(t *testing.T) {
+	h := newHarnessWith(t, func(cfg *Config) { cfg.MaxFills = 1 }, Spec{Key: baseKey, Paused: 2})
+	// Each fill is held for a moment, so a second pass that is not serialized has time to
+	// read the pool while the first is still building and decide it is empty too.
+	h.filler.delay = 20 * time.Millisecond
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _ = h.pool.Refill(context.Background())
+		}()
+	}
+	wg.Wait()
+
+	// Two holes exist in total. If both passes ran concurrently, each would see both holes
+	// and the filler would be called four times.
+	assert.Len(t, h.filler.calls(), 2, "two holes, two fills — the second pass found the pool already full")
+	assert.Equal(t, 2, h.pool.Available(baseKey)[TierPaused])
+}
+
 // TestClaimTakesOneAndRefillsTheHole is the fast path: a claim takes one member, hands
 // it to the adopter rekeyed to the sandbox, and leaves a refill pending for the slot.
 func TestClaimTakesOneAndRefillsTheHole(t *testing.T) {
@@ -388,11 +465,47 @@ func TestClaimDiscardsAMemberWhoseAdoptionFailed(t *testing.T) {
 	require.Len(t, freed, 1, "the member that could not be adopted is freed, not returned")
 	assert.Equal(t, "warm-1", freed[0].ID)
 	assert.Equal(t, 0, h.pool.Available(baseKey)[TierPaused], "and it is not put back")
+
+	// The failed claim's reservation is gone, so the sandbox ID is claimable again. A
+	// reservation left behind would refuse every future lease of this ID with ErrLeased,
+	// which is a create that can never succeed under a name the caller already used.
+	_, stillHeld := h.pool.Lease("sbx-1")
+	assert.False(t, stillHeld, "a failed adoption leaves no reservation behind")
+
+	h.adopter.failWith = nil
+	require.NoError(t, fill(t, h, baseKey, TierPaused))
+	_, err = h.pool.Claim(context.Background(), ClaimRequest{Key: baseKey, SandboxID: "sbx-1"})
+	require.NoError(t, err, "the same sandbox ID can be claimed after a failed adoption")
+}
+
+// TestCommitFailureLeavesNoReservation is the second cleanup path: when Commit refuses
+// (an Adopter that rekeyed onto a taken instance), the reservation must not survive. A
+// surviving reservation would hold the sandbox ID against every later claim.
+func TestCommitFailureLeavesNoReservation(t *testing.T) {
+	h := newHarness(t, Spec{Key: baseKey, Paused: 2})
+	// The adopter hands back an instance another lease already owns, which is exactly
+	// what Commit refuses.
+	h.adopter.rekeyTo = "inst-already-held"
+	h.pool.leases.mu.Lock()
+	h.pool.leases.bySandbox["other"] = Lease{Member: Member{ID: "other", InstanceID: "inst-already-held"}}
+	h.pool.leases.byInstance["inst-already-held"] = "other"
+	h.pool.leases.mu.Unlock()
+
+	require.NoError(t, fill(t, h, baseKey, TierPaused))
+	_, err := h.pool.Claim(context.Background(), ClaimRequest{Key: baseKey, SandboxID: "sbx-1"})
+	require.ErrorIs(t, err, ErrLeased)
+
+	_, held := h.pool.Lease("sbx-1")
+	assert.False(t, held, "a refused commit leaves no reservation")
+	assert.Equal(t, 0, h.pool.Available(baseKey)[TierPaused], "the adopted member is freed, not kept")
+	assert.Len(t, h.discarder.all(), 1)
 }
 
 // TestReleaseDiscardsAndRefills checks the post-use rule: a lease given back is freed
 // (its disk carries the sandbox's writes, so it is not warm for anyone else) and the
-// slot is refilled.
+// slot is refilled. It also pins the ordering the review found unmeasured: the discard
+// happens only because Release freed the ledger key, and a second Release of the same
+// lease frees nothing because it is stale.
 func TestReleaseDiscardsAndRefills(t *testing.T) {
 	h := newHarness(t, Spec{Key: baseKey, Paused: 1})
 	ctx := context.Background()
@@ -407,6 +520,14 @@ func TestReleaseDiscardsAndRefills(t *testing.T) {
 	require.Len(t, h.discarder.all(), 1)
 	assert.Equal(t, "sbx-1", h.discarder.all()[0].ID)
 	assert.Len(t, h.pool.wake, 1, "a release is a hole, so it asks for a refill")
+	_, stillLeased := h.pool.Lease("sbx-1")
+	assert.False(t, stillLeased, "the lease is over once it is released")
+
+	// The same lease released again is stale: it frees nothing and does not error, so a
+	// caller's cleanup path cannot take an instance from whoever holds the ID now.
+	err = h.pool.Release(ctx, lease)
+	require.ErrorIs(t, err, ErrStaleLease)
+	assert.Len(t, h.discarder.all(), 1, "the instance is freed exactly once")
 
 	built, _, err := h.pool.Refill(ctx)
 	require.NoError(t, err)

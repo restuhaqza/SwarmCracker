@@ -15,28 +15,46 @@ import (
 // Taking a member out of a pool already means two claims cannot pop the same slice
 // entry. But a lease is not only "this member was taken": it is "this instance belongs
 // to this sandbox". Those are different claims, and a bug can break the second while
-// the first still holds — a Filler that reused an instance ID, an Adopter retried after
-// a partial failure, two pools built from the same template handed the same instance.
-// The ledger is the invariant checked directly rather than inferred from how the slices
-// happen to be used: before a member becomes a sandbox, its instance ID and the
-// sandbox ID must both be unclaimed, and the ledger refuses the lease if either is not.
+// the first still holds — a Filler that reused an instance ID, an Adopter that rekeyed
+// an instance, two pools built from the same template handed the same instance. The
+// ledger is the invariant checked directly: an instance ID and a sandbox ID must both be
+// unclaimed before a member becomes a sandbox, and every later step re-checks what it is
+// about to record rather than trusting the step before it.
 //
 // # Two keys, both unique
 //
 //   - A sandbox has one lease. Claiming the same sandbox ID twice while the first lease
-//     is live is ErrLeased: the second would rekey an instance the first caller is
-//     using, and the registry would then have two owners for one ID.
-//   - An instance has one lease. Two members that carry the same InstanceID are the
-//     "two leases on one instance" the spec forbids, and the second is refused whatever
-//     sandbox it names.
+//     is live is refused: the second would rekey an instance the first caller is using.
+//   - An instance has one lease. Two members that carry the same InstanceID are the "two
+//     leases on one instance" the spec forbids, and the second is refused whatever
+//     sandbox it names. This is checked on Reserve *and* on Commit, because the Adopter
+//     is allowed to rekey and could otherwise move a lease onto an instance that is
+//     already taken.
 //
-// A released lease frees both keys, so a sandbox ID may be claimed again after its
-// lease ends — that is a new sandbox reusing an old name, which the manager allows.
+// # No identity, no lease
+//
+// A member with no InstanceID cannot be excluded from a second lease, so it is refused
+// rather than leased. The alternative — leasing something the ledger cannot name — is
+// exactly the double booking this type exists to prevent, and it would make the
+// guarantee true only for members that happened to carry an identity.
+//
+// # A lease is released once, and only by its holder
+//
+// Release takes the lease it is ending, not only the sandbox ID. A sandbox ID may be
+// claimed again after its lease ends, so a late release of the *old* lease must not free
+// the new one, and must not free the old instance a second time. Release therefore
+// compares the instance the ledger actually holds against the instance the caller is
+// releasing, and reports whether it was the live lease.
 
 // ErrLeased means the sandbox already has a live lease, or the instance already belongs
 // to one. It is distinct from ErrEmpty: the pool may be full of members and still
 // refuse, because the conflict is about identity, not availability.
 var ErrLeased = errors.New("pool: already leased")
+
+// ErrStaleLease means the lease a caller tried to release is no longer the one the
+// ledger holds for that sandbox: it was already released, or the sandbox ID has been
+// leased again since. Releasing it would free somebody else's lease, so it is refused.
+var ErrStaleLease = errors.New("pool: that lease is no longer live")
 
 // Ledger is the node's live leases, in memory. It is the pool's own bookkeeping, not a
 // store: a lease lives as long as the process that made it, and a daemon restart has no
@@ -56,16 +74,18 @@ func NewLedger() *Ledger {
 	}
 }
 
-// Reserve records a lease about to be handed out and refuses it if either key is taken.
-// It is called before the Adopter runs, so a lease the ledger refuses never reaches an
-// instance: the caller gets ErrLeased and the member is discarded by the pool, not
-// handed to a sandbox that already has one.
+// Reserve records a lease about to be handed out and refuses it if either key is taken
+// or the member has no instance identity. It is called before the Adopter runs, so a
+// lease the ledger refuses never reaches an instance.
 //
-// It is separate from Commit because adoption can fail between the two, and a lease
-// must not be recorded until the instance is really the sandbox's. Reserve holds the
-// keys against another claim in that window; Release gives them back when adoption
-// fails.
+// Reserve is not the last check: Commit re-checks the instance, because the Adopter may
+// rekey it. Reserve's job is to hold both keys against a racing claim in the window
+// between taking a member and adopting it.
 func (l *Ledger) Reserve(m Member, req ClaimRequest) error {
+	if err := m.identify(); err != nil {
+		return err
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -77,47 +97,72 @@ func (l *Ledger) Reserve(m Member, req ClaimRequest) error {
 		return fmt.Errorf("%w: instance %q is already leased to sandbox %q", ErrLeased, m.InstanceID, holder)
 	}
 
-	// Record it now; the member is replaced by the adopted one at Commit. Recording the
-	// member's instance ID is enough to hold both keys against a racing claim.
+	// Record it now; the member is replaced by the adopted one at Commit.
 	l.bySandbox[sandbox] = Lease{Member: m, Request: req}
-	if m.InstanceID != "" {
-		l.byInstance[m.InstanceID] = sandbox
-	}
+	l.byInstance[m.InstanceID] = sandbox
 	return nil
 }
 
-// Commit replaces a reserved lease with the adopted one, so Lookup reports the instance
-// the adopter actually handed over. A sandbox with no reservation is refused, because a
-// commit for a lease that was never reserved is a caller that skipped the protocol.
+// Commit replaces a reserved lease with the adopted one. It re-checks the instance the
+// Adopter returned: an Adopter that rekeys an instance onto one another sandbox already
+// holds must not be able to create the second lease the ledger refused, so the commit is
+// refused instead. When the Adopter rekeys the instance to a new ID, the reservation's
+// old instance key is dropped so it does not linger as a phantom holder.
+//
+// A sandbox with no reservation is refused, because a commit for a lease that was never
+// reserved is a caller that skipped the protocol.
 func (l *Ledger) Commit(sandbox string, lease Lease) error {
+	if err := lease.Member.identify(); err != nil {
+		return err
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if _, ok := l.bySandbox[sandbox]; !ok {
+	reserved, ok := l.bySandbox[sandbox]
+	if !ok {
 		return fmt.Errorf("%w: sandbox %q has no reservation to commit", ErrLeased, sandbox)
 	}
-	l.bySandbox[sandbox] = lease
-	if lease.Member.InstanceID != "" {
-		l.byInstance[lease.Member.InstanceID] = sandbox
+	if holder, held := l.byInstance[lease.Member.InstanceID]; held && holder != sandbox {
+		return fmt.Errorf("%w: instance %q is already leased to sandbox %q", ErrLeased, lease.Member.InstanceID, holder)
 	}
+
+	// The reservation may have held a different instance: the Adopter rekeys. Drop that
+	// key only if it is still this sandbox's, so a rekey cannot free a key it never owned.
+	if reserved.Member.InstanceID != "" && reserved.Member.InstanceID != lease.Member.InstanceID {
+		if l.byInstance[reserved.Member.InstanceID] == sandbox {
+			delete(l.byInstance, reserved.Member.InstanceID)
+		}
+	}
+
+	l.bySandbox[sandbox] = lease
+	l.byInstance[lease.Member.InstanceID] = sandbox
 	return nil
 }
 
-// Release frees a sandbox's lease and the instance it held. Releasing a sandbox with no
-// lease does nothing: a release is idempotent, because it is the cleanup path and a
-// double cleanup must not be an error a caller has to handle.
-func (l *Ledger) Release(sandbox string) {
+// Release ends the lease the caller holds. It is conditional on the instance: a sandbox
+// ID may be leased again after its lease ends, so a late release of the old lease must
+// not free the new one. The instance is compared exactly — an empty instance matches
+// nothing, so a release with no instance identity is refused rather than treated as "any
+// lease for this sandbox", which would be the wildcard that lets a stale caller free
+// somebody else's lease. It reports whether the caller's lease was the live one, so the
+// pool frees an instance exactly once instead of discarding it again under a new owner.
+func (l *Ledger) Release(sandbox, instance string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	lease, ok := l.bySandbox[sandbox]
 	if !ok {
-		return
+		return false
+	}
+	if lease.Member.InstanceID != instance {
+		return false
 	}
 	delete(l.bySandbox, sandbox)
 	if lease.Member.InstanceID != "" && l.byInstance[lease.Member.InstanceID] == sandbox {
 		delete(l.byInstance, lease.Member.InstanceID)
 	}
+	return true
 }
 
 // Lookup returns the lease a sandbox holds, if it holds one. It is how a caller asks
@@ -148,4 +193,13 @@ func (l *Ledger) Sandboxes() []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// identify refuses a member the ledger cannot name: one with no InstanceID has no key to
+// exclude a second lease with, so it cannot be leased safely.
+func (m Member) identify() error {
+	if m.InstanceID == "" {
+		return fmt.Errorf("%w: member %q has no instance ID, so a second lease on it could not be refused", ErrInvalid, m.ID)
+	}
+	return nil
 }
