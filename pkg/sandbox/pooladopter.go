@@ -65,6 +65,19 @@ type WarmPoolAdopter struct {
 // the sandbox record looks like, so the adopter needs nothing else.
 func (m *Manager) AdoptWarmPool() *WarmPoolAdopter { return &WarmPoolAdopter{m: m} }
 
+// adoptTarget is what Adopt has validated before anything is mutated: the two
+// identities, the resolved template kernel, the pool instance and its size/disk.
+type adoptTarget struct {
+	sandboxID  string
+	instanceID string
+	tier       pool.Tier
+	tmpl       template
+	inst       vminstance.Instance
+	size       sandboxSize
+	diskPath   string
+	maxTTL     time.Duration
+}
+
 // Adopt takes ownership of a member for the sandbox the request names.
 //
 // Everything that can refuse is checked before anything is mutated: the sandbox ID and
@@ -79,132 +92,188 @@ func (m *Manager) AdoptWarmPool() *WarmPoolAdopter { return &WarmPoolAdopter{m: 
 // instance nobody owns.
 func (a *WarmPoolAdopter) Adopt(ctx context.Context, member pool.Member, req pool.ClaimRequest) (pool.Member, error) {
 	m := a.m
-	sandboxID := strings.TrimSpace(req.SandboxID)
-	if sandboxID == "" {
-		return pool.Member{}, fmt.Errorf("%w: a lease needs the sandbox it is for", ErrInvalid)
-	}
-	if err := checkID(sandboxID); err != nil {
-		return pool.Member{}, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	if m.cfg.Instances == nil {
-		return pool.Member{}, fmt.Errorf("%w: this node keeps no instance registry to adopt into", ErrNotImplemented)
-	}
-	instanceID := strings.TrimSpace(member.InstanceID)
-	if instanceID == "" {
-		return pool.Member{}, fmt.Errorf("%w: member %q has no instance ID", ErrInvalid, member.ID)
-	}
 
 	// Serialize with create/remove/fork, which allocate IDs and write the same records.
 	m.slots <- struct{}{}
 	defer func() { <-m.slots }()
 
-	// Validation: the template the member was built from, and the kernel a checkpoint
-	// of this sandbox will carry.
-	tmpl, err := m.resolveTemplate(ctx, member.Key.Template)
+	target, err := a.validateAdopt(ctx, member, req)
 	if err != nil {
-		return pool.Member{}, fmt.Errorf("sandbox %s: resolve its template %q: %w", sandboxID, member.Key.Template, err)
+		return pool.Member{}, err
 	}
-	if _, found, err := m.cfg.Store.Get(sandboxID); err != nil {
-		return pool.Member{}, fmt.Errorf("sandbox %s: read its record: %w", sandboxID, err)
-	} else if found {
-		return pool.Member{}, fmt.Errorf("%w: %s", ErrExists, sandboxID)
-	}
-
-	inst, found, err := m.cfg.Instances.Peek(instanceID)
+	releaseHold, err := m.admitAdopt(&target, req.Owner)
 	if err != nil {
-		return pool.Member{}, fmt.Errorf("sandbox %s: read its pool instance %s: %w", sandboxID, instanceID, err)
-	}
-	if !found {
-		return pool.Member{}, fmt.Errorf("sandbox %s: the pool's instance %s is not in this node's registry", sandboxID, instanceID)
-	}
-	if inst.ID != "" && inst.ID != instanceID {
-		return pool.Member{}, fmt.Errorf("%w: instance %s carries registry ID %q", ErrInvalid, instanceID, inst.ID)
-	}
-	if inst.Kind != vminstance.KindPool {
-		return pool.Member{}, fmt.Errorf("%w: instance %s is a %s instance, not a warm pool member", ErrInvalid, instanceID, inst.Kind)
-	}
-	if err := m.checkLeaseCollisions(sandboxID, member, inst); err != nil {
 		return pool.Member{}, err
 	}
 
-	size := sandboxSize{vcpus: member.Key.VCPUs, memoryMB: member.Key.MemoryMB}
-	if size.vcpus <= 0 || size.memoryMB <= 0 {
-		return pool.Member{}, fmt.Errorf("%w: member %q names an invalid size (%d vCPU, %d MiB)", ErrInvalid, member.ID, size.vcpus, size.memoryMB)
-	}
-	diskPath := inst.Disk
-	if diskPath == "" {
-		diskPath = member.Disk
-	}
-
-	// Admission and the hold that carries a paused member's memory over the resume are
-	// one step under the admission lock, so no concurrent create measures the node in
-	// between. The record is written below, and a paused hold is released right after.
-	m.admitMu.Lock()
-	if err := m.admitLease(sandboxID, size, diskBytes(diskPath), req.Owner); err != nil {
-		m.admitMu.Unlock()
-		return pool.Member{}, err
-	}
-	maxTTL, err := m.admitLifetime(0)
+	resumed, err := a.resumeForAdopt(ctx, target, releaseHold)
 	if err != nil {
-		m.admitMu.Unlock()
 		return pool.Member{}, err
-	}
-	releaseHold := func() {}
-	if member.Tier == pool.TierPaused {
-		releaseHold = m.holdLeaseMemory(int64(size.memoryMB))
-	}
-	m.admitMu.Unlock()
-
-	// A paused member is not running, so the guest cannot answer. Resume before the record
-	// says ready, or "ready" would mean "the VM exists" — the exact substitution the
-	// sandbox state machine refuses to make.
-	resumed := false
-	if member.Tier == pool.TierPaused {
-		if err := a.resume(ctx, inst); err != nil {
-			releaseHold()
-			return pool.Member{}, fmt.Errorf("sandbox %s: resume its paused pool member: %w", sandboxID, err)
-		}
-		resumed = true
 	}
 
 	// 1. The instance is this sandbox's now. ID stays the slot's: the VM is running under
 	// it and nothing in this slice renames it.
-	original := inst
-	inst.Kind = vminstance.KindSandbox
-	inst.OwnerID = strings.TrimSpace(req.Owner)
-	if err := m.cfg.Instances.Put(inst); err != nil {
-		problems := []error{fmt.Errorf("sandbox %s: record the instance as this sandbox's: %w", sandboxID, err)}
-		if resumed {
-			if perr := a.pause(context.WithoutCancel(ctx), original); perr != nil {
-				problems = append(problems, fmt.Errorf("sandbox %s: pause the resumed pool member again: %w", sandboxID, perr))
-			}
-		}
-		releaseHold()
-		return pool.Member{}, errors.Join(problems...)
+	original := target.inst
+	inst, err := a.reownInstance(ctx, target, req, resumed, releaseHold)
+	if err != nil {
+		return pool.Member{}, err
 	}
 
 	// 2. The caller's egress policy goes onto the namespace the member already has, named
 	// by the instance ID the VM was booted with.
-	if err := m.applyLeaseNetwork(ctx, sandboxID, member, req.Allow); err != nil {
-		return pool.Member{}, a.rollback(ctx, sandboxID, member, original, len(req.Allow) > 0 && m.cfg.Network != nil, resumed, releaseHold, err)
-	}
 	networkApplied := len(req.Allow) > 0 && m.cfg.Network != nil
+	if err := m.applyLeaseNetwork(ctx, target.sandboxID, member, req.Allow); err != nil {
+		return pool.Member{}, a.rollback(ctx, target.sandboxID, member, original, networkApplied, resumed, releaseHold, err)
+	}
 
 	// 3. The sandbox record, under the caller's ID, carrying both identities: the ID a
 	// reader uses, and the instance ID a teardown needs.
-	rec, err := m.leaseRecord(ctx, sandboxID, req, member, inst, tmpl.kernel, maxTTL)
+	rec, err := m.leaseRecord(ctx, target.sandboxID, req, member, inst, target.tmpl.kernel, target.maxTTL)
 	if err != nil {
-		return pool.Member{}, a.rollback(ctx, sandboxID, member, original, networkApplied, resumed, releaseHold, err)
+		return pool.Member{}, a.rollback(ctx, target.sandboxID, member, original, networkApplied, resumed, releaseHold, err)
 	}
 	releaseHold()
 
 	m.publish(RecordChange(ChangeCreated, rec, m.now()))
 
-	member.ID = sandboxID
+	member.ID = target.sandboxID
 	member.InstanceID = inst.ID
 	member.NetNS = rec.NetNS
 	member.Disk = rec.Disk
 	return member, nil
+}
+
+// validateAdopt performs every check that can refuse the lease before anything exists to
+// roll back: the sandbox ID and record, the pool instance and its ownership, identity
+// collisions, the member's template and size.
+func (a *WarmPoolAdopter) validateAdopt(ctx context.Context, member pool.Member, req pool.ClaimRequest) (adoptTarget, error) {
+	m := a.m
+	sandboxID := strings.TrimSpace(req.SandboxID)
+	if sandboxID == "" {
+		return adoptTarget{}, fmt.Errorf("%w: a lease needs the sandbox it is for", ErrInvalid)
+	}
+	if err := checkID(sandboxID); err != nil {
+		return adoptTarget{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if m.cfg.Instances == nil {
+		return adoptTarget{}, fmt.Errorf("%w: this node keeps no instance registry to adopt into", ErrNotImplemented)
+	}
+	instanceID := strings.TrimSpace(member.InstanceID)
+	if instanceID == "" {
+		return adoptTarget{}, fmt.Errorf("%w: member %q has no instance ID", ErrInvalid, member.ID)
+	}
+
+	// Validation: the template the member was built from, and the kernel a checkpoint
+	// of this sandbox will carry.
+	tmpl, err := m.resolveTemplate(ctx, member.Key.Template)
+	if err != nil {
+		return adoptTarget{}, fmt.Errorf("sandbox %s: resolve its template %q: %w", sandboxID, member.Key.Template, err)
+	}
+	if _, found, err := m.cfg.Store.Get(sandboxID); err != nil {
+		return adoptTarget{}, fmt.Errorf("sandbox %s: read its record: %w", sandboxID, err)
+	} else if found {
+		return adoptTarget{}, fmt.Errorf("%w: %s", ErrExists, sandboxID)
+	}
+
+	inst, err := a.validatePoolInstance(sandboxID, instanceID, member)
+	if err != nil {
+		return adoptTarget{}, err
+	}
+
+	size := sandboxSize{vcpus: member.Key.VCPUs, memoryMB: member.Key.MemoryMB}
+	if size.vcpus <= 0 || size.memoryMB <= 0 {
+		return adoptTarget{}, fmt.Errorf("%w: member %q names an invalid size (%d vCPU, %d MiB)", ErrInvalid, member.ID, size.vcpus, size.memoryMB)
+	}
+	diskPath := inst.Disk
+	if diskPath == "" {
+		diskPath = member.Disk
+	}
+	return adoptTarget{
+		sandboxID:  sandboxID,
+		instanceID: instanceID,
+		tier:       member.Tier,
+		tmpl:       tmpl,
+		inst:       inst,
+		size:       size,
+		diskPath:   diskPath,
+	}, nil
+}
+
+// validatePoolInstance checks the registry record is a warm pool member this sandbox may
+// take over, and that no existing sandbox already owns its instance, namespace or disk.
+func (a *WarmPoolAdopter) validatePoolInstance(sandboxID, instanceID string, member pool.Member) (vminstance.Instance, error) {
+	m := a.m
+	inst, found, err := m.cfg.Instances.Peek(instanceID)
+	if err != nil {
+		return vminstance.Instance{}, fmt.Errorf("sandbox %s: read its pool instance %s: %w", sandboxID, instanceID, err)
+	}
+	if !found {
+		return vminstance.Instance{}, fmt.Errorf("sandbox %s: the pool's instance %s is not in this node's registry", sandboxID, instanceID)
+	}
+	if inst.ID != "" && inst.ID != instanceID {
+		return vminstance.Instance{}, fmt.Errorf("%w: instance %s carries registry ID %q", ErrInvalid, instanceID, inst.ID)
+	}
+	if inst.Kind != vminstance.KindPool {
+		return vminstance.Instance{}, fmt.Errorf("%w: instance %s is a %s instance, not a warm pool member", ErrInvalid, instanceID, inst.Kind)
+	}
+	if err := m.checkLeaseCollisions(sandboxID, member, inst); err != nil {
+		return vminstance.Instance{}, err
+	}
+	return inst, nil
+}
+
+// admitAdopt takes the lease admission and the paused-memory hold in one step under the
+// admission lock, so no concurrent create measures the node in between.
+func (m *Manager) admitAdopt(target *adoptTarget, owner string) (func(), error) {
+	m.admitMu.Lock()
+	defer m.admitMu.Unlock()
+	if err := m.admitLease(target.sandboxID, target.size, diskBytes(target.diskPath), owner); err != nil {
+		return nil, err
+	}
+	maxTTL, err := m.admitLifetime(0)
+	if err != nil {
+		return nil, err
+	}
+	target.maxTTL = maxTTL
+	if target.tier == pool.TierPaused {
+		return m.holdLeaseMemory(int64(target.size.memoryMB)), nil
+	}
+	return func() {}, nil
+}
+
+// resumeForAdopt wakes a paused member before its record says ready; the hold is
+// released if the resume fails because the member is still the pool's.
+func (a *WarmPoolAdopter) resumeForAdopt(ctx context.Context, target adoptTarget, releaseHold func()) (bool, error) {
+	if target.tier != pool.TierPaused {
+		return false, nil
+	}
+	if err := a.resume(ctx, target.inst); err != nil {
+		releaseHold()
+		return false, fmt.Errorf("sandbox %s: resume its paused pool member: %w", target.sandboxID, err)
+	}
+	return true, nil
+}
+
+// reownInstance moves the registry record from the pool to this sandbox, restoring the
+// pool state and pausing the VM again if the write fails.
+func (a *WarmPoolAdopter) reownInstance(
+	ctx context.Context, target adoptTarget, req pool.ClaimRequest, resumed bool, releaseHold func(),
+) (vminstance.Instance, error) {
+	m := a.m
+	inst := target.inst
+	inst.Kind = vminstance.KindSandbox
+	inst.OwnerID = strings.TrimSpace(req.Owner)
+	if err := m.cfg.Instances.Put(inst); err != nil {
+		problems := []error{fmt.Errorf("sandbox %s: record the instance as this sandbox's: %w", target.sandboxID, err)}
+		if resumed {
+			if perr := a.pause(context.WithoutCancel(ctx), target.inst); perr != nil {
+				problems = append(problems, fmt.Errorf("sandbox %s: pause the resumed pool member again: %w", target.sandboxID, perr))
+			}
+		}
+		releaseHold()
+		return vminstance.Instance{}, errors.Join(problems...)
+	}
+	return inst, nil
 }
 
 // rollback restores what Adopt changed before it failed: the member's empty network
