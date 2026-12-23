@@ -444,20 +444,20 @@ func (m *Manager) leaseRecord(
 // VM the pool is about to discard.
 func (a *WarmPoolAdopter) Revert(ctx context.Context, member pool.Member, req pool.ClaimRequest) error {
 	m := a.m
+
+	// Serialize with create/remove/fork, which allocate IDs and write the same records.
+	// The rollback checks the record identity below, so a newer sandbox that reused the
+	// same ID is left alone.
+	m.slots <- struct{}{}
+	defer func() { <-m.slots }()
+
 	sandboxID := strings.TrimSpace(req.SandboxID)
 	var problems []error
-
-	if sandboxID != "" && m.cfg.Store != nil {
-		if _, found, err := m.cfg.Store.Get(sandboxID); err != nil {
-			problems = append(problems, fmt.Errorf("sandbox %s: read its record while rolling back: %w", sandboxID, err))
-		} else if found {
-			if err := m.cfg.Store.Delete(sandboxID); err != nil {
-				problems = append(problems, fmt.Errorf("sandbox %s: delete its record while rolling back: %w", sandboxID, err))
-			}
-		}
-	}
-
 	instanceID := strings.TrimSpace(member.InstanceID)
+
+	if err := a.clearAdoptedRecord(sandboxID, instanceID); err != nil {
+		problems = append(problems, err)
+	}
 	if m.cfg.Network != nil && instanceID != "" && len(req.Allow) > 0 {
 		if _, err := m.cfg.Network.Attach(ctx, instanceID, nil); err != nil {
 			problems = append(problems, fmt.Errorf("sandbox %s: restore the pool member's empty network policy: %w", sandboxID, err))
@@ -482,6 +482,26 @@ func (a *WarmPoolAdopter) Revert(ctx context.Context, member pool.Member, req po
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// clearAdoptedRecord deletes the sandbox record a failed lease wrote, but only when it
+// still belongs to the pool instance this rollback is about. A newer sandbox that reused
+// the same ID has its own record and is left alone.
+func (a *WarmPoolAdopter) clearAdoptedRecord(sandboxID, instanceID string) error {
+	if sandboxID == "" || a.m.cfg.Store == nil {
+		return nil
+	}
+	rec, found, err := a.m.cfg.Store.Get(sandboxID)
+	if err != nil {
+		return fmt.Errorf("sandbox %s: read its record while rolling back: %w", sandboxID, err)
+	}
+	if !found || instanceID == "" || rec.PoolInstanceID != instanceID {
+		return nil
+	}
+	if err := a.m.cfg.Store.Delete(sandboxID); err != nil {
+		return fmt.Errorf("sandbox %s: delete its record while rolling back: %w", sandboxID, err)
+	}
+	return nil
 }
 
 // leaseTTL is the idle TTL a leased sandbox gets: the node's default for a create that

@@ -513,10 +513,13 @@ func (m *Manager) ForkFromSandbox(ctx context.Context, sandboxID string, req For
 			if owner == "" {
 				owner = rec.Owner
 			}
-			if err := m.admitClones(m.size(rec.VCPUs, rec.MemoryMB), rec.Disk, count, owner); err != nil {
-				return nil, err
+			m.admitMu.Lock()
+			err := m.admitClones(m.size(rec.VCPUs, rec.MemoryMB), rec.Disk, count, owner)
+			if err == nil {
+				_, err = m.admitLifetime(req.MaxTTL)
 			}
-			if _, err := m.admitLifetime(req.MaxTTL); err != nil {
+			m.admitMu.Unlock()
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -585,7 +588,44 @@ func (m *Manager) Fork(ctx context.Context, req ForkRequest) ([]Record, error) {
 	// refused while it still holds nothing at all. The lifetime is admitted here too: a
 	// clone of a sandbox that may live a day is a sandbox that may live a day, and asking
 	// for more than this node grants is refused before any clone exists.
-	if err := m.admitClones(m.size(chk.VCPUs, chk.MemoryMB), chk.Disk, count, owner); err != nil {
+	//
+	// Admission and the clones' created records are taken under admitMu together, as a
+	// create's admission and record are: a concurrent create or warm fill either measures
+	// the node before this fork and is counted, or sees the clones' records. It can never
+	// measure between the check and the records and promise the same memory twice.
+	size := m.size(chk.VCPUs, chk.MemoryMB)
+	records, err := m.admitFork(chk, req, size, count, owner)
+	if err != nil {
+		return nil, err
+	}
+
+	staged, err := m.stageCheckpointImages(ctx, chk)
+	if err != nil {
+		return nil, errors.Join(err, m.deleteForkRecords(records))
+	}
+	defer func() { _ = os.RemoveAll(staged.dir) }()
+
+	forks := make([]Record, 0, count)
+	for i := range records {
+		rec := records[i]
+		if err := m.buildFork(ctx, &rec, chk, staged); err != nil {
+			_, ferr := m.fail(ctx, &rec, err)
+			return forks, errors.Join(ferr, m.deleteForkRecords(records[i+1:]))
+		}
+		forks = append(forks, rec)
+	}
+	return forks, nil
+}
+
+// admitFork admits a fork and writes the created record of every clone under admitMu, so
+// the memory and owner share the admission grants are represented before another
+// admission can measure the node. On a refusal or write failure it withdraws the records
+// already written and returns no clone.
+func (m *Manager) admitFork(chk CheckpointRecord, req ForkRequest, size sandboxSize, count int, owner string) ([]Record, error) {
+	m.admitMu.Lock()
+	defer m.admitMu.Unlock()
+
+	if err := m.admitClones(size, chk.Disk, count, owner); err != nil {
 		return nil, err
 	}
 	maxTTL, err := m.admitLifetime(req.MaxTTL)
@@ -593,25 +633,36 @@ func (m *Manager) Fork(ctx context.Context, req ForkRequest) ([]Record, error) {
 		return nil, err
 	}
 
-	staged, err := m.stageCheckpointImages(ctx, chk)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = os.RemoveAll(staged.dir) }()
-
-	forks := make([]Record, 0, count)
+	records := make([]Record, 0, count)
 	for i := 0; i < count; i++ {
 		requested := ""
 		if len(req.IDs) != 0 {
 			requested = req.IDs[i]
 		}
-		rec, err := m.forkOne(ctx, chk, staged, requested, owner, req.TTL, maxTTL)
+		id, err := m.allocateID(requested)
 		if err != nil {
-			return forks, err
+			return nil, errors.Join(err, m.deleteForkRecords(records))
 		}
-		forks = append(forks, rec)
+		rec := m.newForkRecord(id, chk, owner, req.TTL, maxTTL, size)
+		if err := m.cfg.Store.Put(rec); err != nil {
+			return nil, errors.Join(err, m.deleteForkRecords(records))
+		}
+		records = append(records, rec)
 	}
-	return forks, nil
+	return records, nil
+}
+
+// deleteForkRecords removes created records a fork decided not to build — the ones
+// written to reserve admission when an ID, staging or an earlier clone failed. They
+// hold nothing, so removing them is the whole rollback.
+func (m *Manager) deleteForkRecords(records []Record) error {
+	var problems []error
+	for _, rec := range records {
+		if err := m.cfg.Store.Delete(rec.ID); err != nil {
+			problems = append(problems, fmt.Errorf("sandbox %s: withdraw the unused fork record: %w", rec.ID, err))
+		}
+	}
+	return errors.Join(problems...)
 }
 
 // stagedImages is a checkpoint's state document and memory image as files, which is what
@@ -670,28 +721,6 @@ func (m *Manager) stageCheckpointImages(ctx context.Context, chk CheckpointRecor
 		return stagedImages{}, fmt.Errorf("checkpoint %q: stage its memory image: %w", chk.Name, err)
 	}
 	return staged, nil
-}
-
-// forkOne is one clone, built the way a create builds a sandbox: record, network, disk,
-// launch, ready — with the images and the credential the checkpoint supplies.
-func (m *Manager) forkOne(
-	ctx context.Context, chk CheckpointRecord, staged stagedImages, requested, owner string, ttl, maxTTL time.Duration,
-) (Record, error) {
-	id, err := m.allocateID(requested)
-	if err != nil {
-		return Record{}, err
-	}
-	rec := m.newForkRecord(id, chk, owner, ttl, maxTTL, m.size(chk.VCPUs, chk.MemoryMB))
-
-	// The record exists before anything is allocated under it, exactly as in create:
-	// a fork that dies half-way leaves a record whose teardown knows what to free.
-	if err := m.cfg.Store.Put(rec); err != nil {
-		return Record{}, err
-	}
-	if err := m.buildFork(ctx, &rec, chk, staged); err != nil {
-		return m.fail(ctx, &rec, err)
-	}
-	return rec, nil
 }
 
 // newForkRecord is the record a clone starts from: the checkpoint's template, kernel,

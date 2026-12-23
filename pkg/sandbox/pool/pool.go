@@ -510,6 +510,9 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 	if err := req.valid(); err != nil {
 		return Lease{}, err
 	}
+	// The sandbox ID is one identity across the ledger, Adopt, admission and teardown;
+	// normalizing it here keeps a padded claim from storing a lease nobody can release.
+	req.SandboxID = strings.TrimSpace(req.SandboxID)
 
 	// Finish any retained cleanup from an earlier failed release or discard. It is best
 	// effort here: a cleanup that still fails stays retained and the claim continues.
@@ -584,14 +587,7 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 			request:  req,
 			instance: member.InstanceID,
 			release:  true,
-		}
-		if reverter, ok := p.cfg.Adopter.(Reverter); ok {
-			if rerr := reverter.Revert(context.WithoutCancel(ctx), adopted, req); rerr != nil {
-				task.revert = true
-				p.queueCleanup(task)
-				p.kick()
-				return Lease{}, errors.Join(err, rerr)
-			}
+			revert:   true,
 		}
 		derr := p.discardOrQueue(ctx, task)
 		p.kick()
@@ -615,21 +611,28 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 // sandbox ID was leased again — is refused with ErrStaleLease and frees nothing: the
 // instance belongs to whoever holds it now, and freeing it here would take it from them.
 func (p *Pool) Release(ctx context.Context, lease Lease) error {
-	leaseNow, ok := p.leases.Lookup(lease.Request.SandboxID)
-	if !ok || leaseNow.Member.InstanceID != lease.Member.InstanceID {
-		return fmt.Errorf("%w: sandbox %q does not hold instance %q", ErrStaleLease, lease.Request.SandboxID, lease.Member.InstanceID)
+	sandbox, instance := lease.Request.SandboxID, lease.Member.InstanceID
+	leaseNow, ok := p.leases.BeginRelease(sandbox, instance)
+	if !ok {
+		return fmt.Errorf("%w: sandbox %q does not hold instance %q", ErrStaleLease, sandbox, instance)
+	}
+	task := cleanupTask{
+		member:   leaseNow.Member,
+		request:  leaseNow.Request,
+		instance: instance,
+		release:  true,
 	}
 	// Discard first, release the ledger entry only after it succeeded: a failed free
 	// keeps the lease retryable through this same call (and queued for a later pass),
 	// rather than turning the retry into ErrStaleLease with the VM leaked.
-	err := p.discardOrQueue(ctx, cleanupTask{
-		member:   leaseNow.Member,
-		request:  leaseNow.Request,
-		instance: leaseNow.Member.InstanceID,
-		release:  true,
-	})
-	if err != nil {
+	if err := p.runCleanupTask(ctx, task); err != nil {
+		p.leases.CancelRelease(sandbox, instance)
+		p.queueCleanup(task)
 		return err
+	}
+	p.leases.FinishRelease(sandbox, instance)
+	if task.onSuccess != nil {
+		task.onSuccess()
 	}
 	p.kick()
 	return nil
@@ -779,13 +782,17 @@ func memberIDs(m Member) []string {
 // already done, which makes a retried teardown idempotent.
 func (p *Pool) ReleaseSandbox(ctx context.Context, sandbox, instance string) error {
 	lease, ok := p.leases.Lookup(sandbox)
-	if !ok {
+	if !ok || lease.Member.InstanceID != instance {
 		return nil
 	}
-	if lease.Member.InstanceID != instance {
-		return nil
+	if err := p.Release(ctx, lease); err != nil {
+		if errors.Is(err, ErrStaleLease) {
+			// Already released, or another release/cleanup path won the single-flight.
+			return nil
+		}
+		return err
 	}
-	return p.Release(ctx, lease)
+	return nil
 }
 
 // kick asks for a refill without blocking. The channel is buffered to one, so a burst
@@ -820,11 +827,10 @@ func (p *Pool) discard(ctx context.Context, m Member) error {
 	return nil
 }
 
-// cleanup runs one retained cleanup: roll back the Adopt's record if that failed too,
-// discard the member, and only then release what the ledger keys keep. The ledger is
-// released last so a failure keeps the lease retryable rather than losing the only key
-// that names the leaked instance.
-func (p *Pool) cleanup(ctx context.Context, task cleanupTask) error {
+// runCleanupTask rolls back the Adopt's record if asked, then discards the member. It
+// does not touch the ledger; the caller holds or just acquired the release mark and
+// finishes or cancels it around this call.
+func (p *Pool) runCleanupTask(ctx context.Context, task cleanupTask) error {
 	if task.revert {
 		if reverter, ok := p.cfg.Adopter.(Reverter); ok {
 			if err := reverter.Revert(context.WithoutCancel(ctx), task.member, task.request); err != nil {
@@ -832,12 +838,33 @@ func (p *Pool) cleanup(ctx context.Context, task cleanupTask) error {
 			}
 		}
 	}
-	if err := p.discard(ctx, task.member); err != nil {
+	return p.discard(ctx, task.member)
+}
+
+// cleanup runs one retained cleanup: for a release task it first claims the same
+// single-flight mark Release uses, so a retained retry and a direct Release cannot both
+// discard one member. The mark is released only when the discard succeeds, and the
+// ledger entry is ended only after that.
+func (p *Pool) cleanup(ctx context.Context, task cleanupTask) error {
+	if !task.release {
+		if err := p.runCleanupTask(ctx, task); err != nil {
+			return err
+		}
+		if task.onSuccess != nil {
+			task.onSuccess()
+		}
+		return nil
+	}
+	if _, ok := p.leases.BeginRelease(task.request.SandboxID, task.instance); !ok {
+		// The lease is already released, or another path is releasing it right now.
+		// That path either finishes it or queues its own retry, so this task is done.
+		return nil
+	}
+	if err := p.runCleanupTask(ctx, task); err != nil {
+		p.leases.CancelRelease(task.request.SandboxID, task.instance)
 		return err
 	}
-	if task.release {
-		p.leases.Release(task.request.SandboxID, task.instance)
-	}
+	p.leases.FinishRelease(task.request.SandboxID, task.instance)
 	if task.onSuccess != nil {
 		task.onSuccess()
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -267,5 +268,133 @@ func TestRetryCleanupsKeepsATaskThatStillFails(t *testing.T) {
 	require.NoError(t, err)
 	_, still = h.pool.Lease("sbx-1")
 	assert.False(t, still)
+	assert.Len(t, h.discarder.all(), 1)
+}
+
+// blockingDiscarder holds every Discard inside the call, so a test can prove only one
+// release path reaches it at a time.
+type blockingDiscarder struct {
+	mu      sync.Mutex
+	calls   int
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (d *blockingDiscarder) Discard(context.Context, Member) error {
+	d.mu.Lock()
+	d.calls++
+	d.mu.Unlock()
+	select {
+	case d.entered <- struct{}{}:
+	default:
+	}
+	<-d.gate
+	return nil
+}
+
+func (d *blockingDiscarder) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+// Finding 1 of the second review: Release, ReleaseSandbox and retained cleanup share one
+// release mark, so two concurrent callers for the same lease discard the member once and
+// the loser does not free the instance again.
+func TestConcurrentReleaseDiscardsAMemberOnce(t *testing.T) {
+	cases := []struct {
+		name     string
+		second   func(*harness, Lease) error
+		secondIs error
+	}{
+		{
+			name: "Release twice",
+			second: func(h *harness, lease Lease) error {
+				return h.pool.Release(context.Background(), lease)
+			},
+			secondIs: ErrStaleLease,
+		},
+		{
+			name: "ReleaseSandbox racing Release",
+			second: func(h *harness, lease Lease) error {
+				return h.pool.ReleaseSandbox(context.Background(), "sbx-1", lease.Member.InstanceID)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, Spec{Key: baseKey, Paused: 1})
+			lease, err := fillAndClaim(t, h, "sbx-1")
+			require.NoError(t, err)
+
+			blocker := &blockingDiscarder{entered: make(chan struct{}, 4), gate: make(chan struct{})}
+			h.pool.cfg.Discarder = blocker
+
+			firstCh := make(chan error, 1)
+			go func() { firstCh <- h.pool.Release(context.Background(), lease) }()
+			select {
+			case <-blocker.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the first Release never reached Discard")
+			}
+
+			secondCh := make(chan error, 1)
+			go func() { secondCh <- tc.second(h, lease) }()
+
+			var secondErr error
+			duplicate, timedOut := false, false
+			select {
+			case secondErr = <-secondCh:
+			case <-blocker.entered:
+				duplicate = true
+			case <-time.After(5 * time.Second):
+				timedOut = true
+			}
+			close(blocker.gate)
+			firstErr := <-firstCh
+			if duplicate || timedOut {
+				secondErr = <-secondCh
+			}
+
+			assert.False(t, duplicate, "a second release path reached Discard while the first was in flight")
+			assert.False(t, timedOut, "the second release path did not finish")
+			if tc.secondIs != nil {
+				assert.ErrorIs(t, secondErr, tc.secondIs)
+			} else {
+				assert.NoError(t, secondErr)
+			}
+			require.NoError(t, firstErr)
+			assert.Equal(t, 1, blocker.count(), "the member is discarded exactly once")
+			_, held := h.pool.Lease("sbx-1")
+			assert.False(t, held)
+		})
+	}
+}
+
+// Finding 5 of the second review: a padded sandbox ID is one identity across the lease,
+// the adopter, admission and teardown, so Claim stores the trimmed key and the lease can
+// be released and credited under the name its caller later uses.
+func TestClaimNormalizesSandboxIDWhitespace(t *testing.T) {
+	h := newHarness(t, Spec{Key: baseKey, Running: 1})
+	require.NoError(t, fill(t, h, baseKey, TierRunning))
+
+	var reservedDuringClaim int64
+	h.adopter.probe = func() {
+		reservedDuringClaim = h.pool.ReservedMemoryFor("sbx-padded")
+	}
+	lease, err := h.pool.Claim(context.Background(), ClaimRequest{
+		Key: baseKey, SandboxID: "  sbx-padded  ",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "sbx-padded", lease.Request.SandboxID)
+
+	_, held := h.pool.Lease("sbx-padded")
+	assert.True(t, held, "the lease is stored under the trimmed sandbox ID")
+	assert.Equal(t, int64(baseKey.MemoryMB), reservedDuringClaim,
+		"the reservation is credited to the same trimmed sandbox ID")
+
+	require.NoError(t, h.pool.ReleaseSandbox(context.Background(), "sbx-padded", lease.Member.InstanceID))
+	_, held = h.pool.Lease("sbx-padded")
+	assert.False(t, held, "teardown releases the lease under its trimmed ID")
 	assert.Len(t, h.discarder.all(), 1)
 }

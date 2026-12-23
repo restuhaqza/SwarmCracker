@@ -64,6 +64,10 @@ type Ledger struct {
 	mu         sync.Mutex
 	bySandbox  map[string]Lease
 	byInstance map[string]string // instance ID -> the sandbox that holds it
+	// releasing marks a sandbox whose lease is being discarded right now, so two
+	// concurrent Release/ReleaseSandbox/cleanup paths cannot both free the same
+	// member. A failed discard cancels the mark and leaves the lease retryable.
+	releasing map[string]string
 	// reserved marks the sandboxes whose lease is reserved but not yet committed. A
 	// reservation's instance memory is still counted by the pool (see Pool.HeldMemoryMB)
 	// until the sandbox's own record commits it, and a claim that is about to lease it
@@ -77,8 +81,58 @@ func NewLedger() *Ledger {
 	return &Ledger{
 		bySandbox:  map[string]Lease{},
 		byInstance: map[string]string{},
+		releasing:  map[string]string{},
 		reserved:   map[string]Member{},
 	}
+}
+
+// BeginRelease claims the single-flight right to discard one lease. It succeeds only
+// when the sandbox still holds that exact instance and no other caller is releasing
+// it; the caller must finish with FinishRelease on success or CancelRelease on failure.
+// This is what makes Release, ReleaseSandbox, and retained cleanup retries free an
+// instance exactly once.
+func (l *Ledger) BeginRelease(sandbox, instance string) (Lease, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lease, ok := l.bySandbox[sandbox]
+	if !ok || lease.Member.InstanceID != instance {
+		return Lease{}, false
+	}
+	if _, busy := l.releasing[sandbox]; busy {
+		return Lease{}, false
+	}
+	l.releasing[sandbox] = instance
+	return lease, true
+}
+
+// CancelRelease clears a release mark after a failed discard, leaving the lease live
+// so the caller (or a retained cleanup task) can retry it.
+func (l *Ledger) CancelRelease(sandbox, instance string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.releasing[sandbox] == instance {
+		delete(l.releasing, sandbox)
+	}
+}
+
+// FinishRelease ends the lease whose discard succeeded under BeginRelease.
+func (l *Ledger) FinishRelease(sandbox, instance string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.releasing[sandbox] != instance {
+		return false
+	}
+	delete(l.releasing, sandbox)
+	lease, ok := l.bySandbox[sandbox]
+	if !ok || lease.Member.InstanceID != instance {
+		return false
+	}
+	delete(l.bySandbox, sandbox)
+	delete(l.reserved, sandbox)
+	if lease.Member.InstanceID != "" && l.byInstance[lease.Member.InstanceID] == sandbox {
+		delete(l.byInstance, lease.Member.InstanceID)
+	}
+	return true
 }
 
 // Reserve records a lease about to be handed out and refuses it if either key is taken

@@ -862,3 +862,176 @@ func TestRemoveKeepsRecordWhenPoolLeaseReleaseFails(t *testing.T) {
 	_, leaseHeld = p.Lease("sbx-leased")
 	assert.False(t, leaseHeld)
 }
+
+// Finding 2 of the second review: Revert serializes with create/remove/fork, so a
+// rollback cannot race their record read and delete.
+func TestRevertWaitsForTheManagerSlot(t *testing.T) {
+	f := newFixture(t)
+	member := leasedMember(t)
+	seedPoolInstance(t, f, member)
+	req := pool.ClaimRequest{Key: member.Key, SandboxID: "sbx-leased", Owner: "ci"}
+	adopted, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, req)
+	require.NoError(t, err)
+
+	f.manager.slots <- struct{}{}
+	done := make(chan error, 1)
+	go func() {
+		done <- f.manager.AdoptWarmPool().Revert(context.Background(), adopted, req)
+	}()
+
+	select {
+	case err := <-done:
+		<-f.manager.slots
+		t.Fatalf("Revert ran while the manager slot was held: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	<-f.manager.slots
+	require.NoError(t, <-done)
+}
+
+// Finding 2: Revert only deletes a record that still belongs to the pool instance it is
+// rolling back. A newer sandbox that reused the same ID keeps its record.
+func TestRevertKeepsANewerRecordWithTheSameID(t *testing.T) {
+	f := newFixture(t)
+	member := leasedMember(t)
+	seedPoolInstance(t, f, member)
+	req := pool.ClaimRequest{
+		Key: member.Key, SandboxID: "sbx-leased", Owner: "ci",
+		Allow: []string{"example.com:443"},
+	}
+	adopted, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, req)
+	require.NoError(t, err)
+
+	newer := testRecord("sbx-leased")
+	newer.PoolInstanceID = "slot-newer"
+	require.NoError(t, f.store.Put(newer))
+
+	require.NoError(t, f.manager.AdoptWarmPool().Revert(context.Background(), adopted, req))
+	stored, found, err := f.store.Get("sbx-leased")
+	require.NoError(t, err)
+	require.True(t, found, "the newer sandbox record is left alone")
+	assert.Equal(t, "slot-newer", stored.PoolInstanceID)
+}
+
+// measuringPool is a WarmPool that signals every time admission calls HeldMemoryMB, so
+// a test can see whether an operation reached the node measurement while admitMu is held.
+type measuringPool struct {
+	measured chan struct{}
+}
+
+func (p *measuringPool) HeldMemoryMB() int64 {
+	select {
+	case p.measured <- struct{}{}:
+	default:
+	}
+	return 0
+}
+
+func (p *measuringPool) ReservedMemoryMB() int64        { return 0 }
+func (p *measuringPool) ReservedMemoryFor(string) int64 { return 0 }
+
+// Finding 3 of the second review: Fork and ForkFromSandbox measure the node under
+// admitMu, as Create and Adopt do, so they cannot race another admission between the
+// check and the records that reserve its memory.
+func TestForkAdmissionIsSerializedWithOtherAdmissions(t *testing.T) {
+	assertBlocked := func(t *testing.T, c *checkpointFixture, start func() error) {
+		t.Helper()
+		pool := &measuringPool{measured: make(chan struct{}, 16)}
+		c.manager.cfg.WarmPool = pool
+
+		c.manager.admitMu.Lock()
+		done := make(chan error, 1)
+		go func() { done <- start() }()
+		select {
+		case <-pool.measured:
+			c.manager.admitMu.Unlock()
+			<-done
+			t.Fatal("the fork measured the node while admitMu was held")
+		case <-time.After(300 * time.Millisecond):
+		}
+		c.manager.admitMu.Unlock()
+		require.NoError(t, <-done)
+	}
+
+	t.Run("Fork", func(t *testing.T) {
+		c := forkFixture(t, nil)
+		c.readySandbox(t, "sbx-1")
+		_, err := c.manager.Checkpoint(context.Background(), "sbx-1", "c1")
+		require.NoError(t, err)
+
+		assertBlocked(t, c, func() error {
+			_, err := c.manager.Fork(context.Background(), ForkRequest{
+				Checkpoint: "c1", IDs: []string{"clone-1"},
+			})
+			return err
+		})
+	})
+
+	t.Run("ForkFromSandbox", func(t *testing.T) {
+		c := forkFixture(t, nil)
+		c.readySandbox(t, "sbx-1")
+
+		assertBlocked(t, c, func() error {
+			_, err := c.manager.ForkFromSandbox(context.Background(), "sbx-1", ForkRequest{
+				IDs: []string{"clone-1"},
+			})
+			return err
+		})
+	})
+}
+
+// Finding 4 of the second review: Create uses the record it just wrote instead of
+// rereading it. A record that disappears after Put does not fail the create before the
+// build, which then writes its record again.
+func TestCreateContinuesWithTheLocalRecordAfterPut(t *testing.T) {
+	f := newFixture(t)
+	original := createRecordWritten
+	createRecordWritten = func(id string) {
+		if err := os.Remove(filepath.Join(f.store.Dir(), id+".json")); err != nil {
+			t.Errorf("remove the written record: %v", err)
+		}
+	}
+	t.Cleanup(func() { createRecordWritten = original })
+
+	rec, err := f.manager.Create(context.Background(), CreateRequest{Template: "base", ID: "sbx-1"})
+	require.NoError(t, err, "the create continues from the record it wrote")
+	assert.Equal(t, StateReady, rec.State)
+	assert.Len(t, f.launcher.requests, 1, "the build still runs")
+
+	stored, found, err := f.store.Get("sbx-1")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, StateReady, stored.State)
+}
+
+// A fork whose later clone fails withdraws the created records of clones it never
+// attempted, while the clone that failed keeps its failed record and the earlier clone
+// stands ready.
+func TestAFailedForkCloneWithdrawsItsUnbuiltSiblings(t *testing.T) {
+	c := forkFixture(t, nil)
+	c.readySandbox(t, "sbx-1")
+	_, err := c.manager.Checkpoint(context.Background(), "sbx-1", "c1")
+	require.NoError(t, err)
+
+	starts := 0
+	c.launcher.onStart = func() {
+		starts++
+		if starts == 2 {
+			c.launcher.err = errors.New("the second clone cannot boot")
+		}
+	}
+	forks, err := c.manager.Fork(context.Background(), ForkRequest{
+		Checkpoint: "c1", Count: 3, IDs: []string{"clone-1", "clone-2", "clone-3"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "second clone cannot boot")
+	require.Len(t, forks, 1)
+	assert.Equal(t, "clone-1", forks[0].ID)
+	assert.Equal(t, StateReady, forks[0].State)
+
+	failed, getErr := c.manager.Get("clone-2")
+	require.NoError(t, getErr)
+	assert.Equal(t, StateFailed, failed.State)
+	_, getErr = c.manager.Get("clone-3")
+	assert.ErrorIs(t, getErr, ErrNotFound, "an unbuilt clone's record is withdrawn")
+}

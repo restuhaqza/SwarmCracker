@@ -401,31 +401,30 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (Record, error)
 	// a window where the same memory is promised twice.
 	size := m.size(req.VCPUs, req.MemoryMB)
 	m.admitMu.Lock()
-	id, err := func() (string, error) {
+	rec, err := func() (Record, error) {
 		if err := m.admit(template, size, req.Owner); err != nil {
-			return "", err
+			return Record{}, err
 		}
 		maxTTL, err := m.admitLifetime(req.MaxTTL)
 		if err != nil {
-			return "", err
+			return Record{}, err
 		}
 		id, err := m.allocateID(req.ID)
 		if err != nil {
-			return "", err
+			return Record{}, err
 		}
 		rec := m.newRecord(id, req, template, size, maxTTL)
 		if err := m.cfg.Store.Put(rec); err != nil {
-			return "", err
+			return Record{}, err
 		}
-		return id, nil
+		return rec, nil
 	}()
 	m.admitMu.Unlock()
 	if err != nil {
 		return Record{}, err
 	}
-	rec, err := m.Get(id)
-	if err != nil {
-		return Record{}, err
+	if createRecordWritten != nil {
+		createRecordWritten(rec.ID)
 	}
 
 	// From here the record exists, so every failure has to leave it saying what
@@ -764,6 +763,10 @@ func (m *Manager) publish(change Change) {
 
 // errVMGone is the reason a sandbox gets when its VMM is no longer there.
 var errVMGone = errors.New("the sandbox's VMM is gone: the instance is no longer in this node's registry")
+
+// createRecordWritten is a test seam that runs after a create's record is written and
+// before the sandbox is built. It is nil in production.
+var createRecordWritten func(id string)
 
 // running reports whether the node still has a live VM recorded for id.
 func (m *Manager) running(id string) bool {
