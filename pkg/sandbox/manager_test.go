@@ -70,6 +70,7 @@ func (f *fakeLauncher) JailRoot(id string) string {
 type fakeNetwork struct {
 	network   netpolicy.Network
 	attached  []string
+	allows    [][]string
 	detached  []string
 	attachErr error
 	detachErr error
@@ -83,8 +84,9 @@ type fakeNetwork struct {
 	inboundErr error
 }
 
-func (f *fakeNetwork) Attach(_ context.Context, id string, _ []string) (netpolicy.Network, error) {
+func (f *fakeNetwork) Attach(_ context.Context, id string, allow []string) (netpolicy.Network, error) {
 	f.attached = append(f.attached, id)
+	f.allows = append(f.allows, append([]string(nil), allow...))
 	if f.attachErr != nil {
 		return netpolicy.Network{}, f.attachErr
 	}
@@ -894,9 +896,13 @@ func TestCreateTakesTheSizeAndTheIdleTtlTheCallerNamed(t *testing.T) {
 func TestAFailedCreateKeepsWhatItCouldNotFree(t *testing.T) {
 	f := newFixture(t)
 
-	require.NoError(t, f.instances.Put(vminstance.Instance{
-		ID: "sbx-1", Kind: vminstance.KindSandbox, PID: 4242,
-	}))
+	// The launcher publishes the instance record during the launch, as the real one does;
+	// seeding it before the create would collide with the new ID-uniqueness check.
+	f.launcher.onStart = func() {
+		_ = f.instances.Put(vminstance.Instance{
+			ID: "sbx-1", Kind: vminstance.KindSandbox, PID: 4242,
+		})
+	}
 	f.instances.alive = func(int) bool { return true }
 	original := stopVMM
 	stopVMM = func(int, time.Duration) error { return fmt.Errorf("process is wedged") }

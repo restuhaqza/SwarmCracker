@@ -105,7 +105,7 @@ func (m *Manager) Checkpoint(ctx context.Context, id, name string) (CheckpointRe
 		return CheckpointRecord{}, err
 	}
 
-	inst, found, err := m.cfg.Instances.Peek(rec.ID)
+	inst, found, err := m.cfg.Instances.Peek(rec.InstanceID())
 	if err != nil {
 		return CheckpointRecord{}, fmt.Errorf("sandbox %s: read its instance record: %w", rec.ID, err)
 	}
@@ -140,7 +140,7 @@ func (m *Manager) Checkpoint(ctx context.Context, id, name string) (CheckpointRe
 	}
 	defer m.release(ctx, rec)
 
-	info, err := m.cfg.Snapshots.CreateSnapshot(ctx, rec.ID, inst.APISocket, snapshot.CreateOptions{
+	info, err := m.cfg.Snapshots.CreateSnapshot(ctx, rec.InstanceID(), inst.APISocket, snapshot.CreateOptions{
 		JailRoot:   rec.JailRoot,
 		RootfsPath: rec.Disk,
 		VCPUCount:  rec.VCPUs,
@@ -233,7 +233,7 @@ func (m *Manager) publishCheckpoint(
 		BootID:       rec.BootID,
 		Quiesce:      QuiesceOutcome{Mode: frozen.Mode, Mounts: frozen.Mounts},
 		Mem:          manifest,
-		VsockPath:    m.chrootVsockPath(rec.ID),
+		VsockPath:    m.chrootVsockPath(rec.InstanceID()),
 		State:        statePath,
 		Disk:         diskPath,
 		Token:        token,

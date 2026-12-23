@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/restuhaqza/swarmcracker/pkg/sandbox/pool"
@@ -302,13 +303,25 @@ func (m *Manager) heldNow() (held, error) {
 
 	// The pool's memory is counted on top of the sandboxes', because it is memory the
 	// node has already given to a booted VM that nobody has leased yet. A member is in
-	// this number from the moment a fill admits it until its reservation commits, at which
-	// point its sandbox record carries it; see HeldMemoryMB and the lease credit in
-	// admitLease, which is how the handoff is counted once rather than twice or never. A
-	// paused member contributes nothing, because its memory is on disk.
+	// this number from the moment a fill is admitted (including while it is still booting,
+	// via the fill hold) until its reservation commits, at which point its sandbox record
+	// carries it; see HeldMemoryMB and the lease credit in admitLease. A paused member
+	// contributes nothing while it rests, because its memory is on disk; the adopter holds
+	// its memory explicitly from the moment it resumes it until its record is written.
 	if m.cfg.WarmPool != nil {
 		h.warmMB = m.cfg.WarmPool.HeldMemoryMB()
+		// A WarmPool that does not implement HoldFillMemory (a test fake) is still
+		// accounted for by the manager's own pending counter.
+		if _, ok := m.cfg.WarmPool.(fillMemoryHolder); !ok {
+			h.warmMB += m.warmFillPendingMB.Load()
+		}
 		h.memoryMB += h.warmMB
+	}
+	// A paused member that is being resumed and recorded is in handoff: its memory is
+	// real from the moment Resume returns, and its record does not exist until the
+	// Adopter writes it. The hold covers that window for any admission caller.
+	if pending := m.leasePendingMB.Load(); pending > 0 {
+		h.memoryMB += pending
 	}
 	return h, nil
 }
@@ -440,25 +453,24 @@ func (m *Manager) admit(tmpl template, size sandboxSize, owner string) error {
 // claims could reserve the same member. The record is written second, when the Adopter's
 // create completes.
 //
-// The only window where a member could be counted twice is between the take and the
-// record write, and there is no window where it is counted zero times: the pool counts
-// both idle members and uncommitted reservations (HeldMemoryMB), so a member in that
-// window is still in the pool's number. Counting it twice would be the unsafe direction,
-// so the pool drops a member from its number when the reservation commits; until then it
-// is the pool's, and the create that is leasing it is credited for it here, which is why
-// a pool that fills the node's budget can still hand its members out.
-func (m *Manager) admitLease(size sandboxSize, owner string) error {
+// The take and the ledger reservation happen under the pool lock, so there is no window
+// where the member is counted zero times: the pool counts both idle members and reserved
+// ones (HeldMemoryMB), and the leasing create is credited for its own reservation here.
+// Between the ready record being written and the reservation committing the memory is
+// briefly counted on both sides — the safe direction, never zero — and the pool drops
+// the reservation when it commits. That is what lets a pool filling the node's budget
+// still hand its members out.
+func (m *Manager) admitLease(sandboxID string, size sandboxSize, reservation int64, owner string) error {
 	current, err := m.heldNow()
 	if err != nil {
 		return err
 	}
-	// The credit is exactly the member memory the pool is counting but the sandbox's
-	// record will not cover until it is written: the reservations in flight for this
-	// claim. It is read from the pool rather than passed in, so a lease admitted here is
-	// credited for what the pool really holds, not for a number the caller computed.
+	// The credit is the reservation for THIS sandbox's claim, read from the pool by
+	// sandbox identity: another lease's running reservation must not credit a paused
+	// lease, and a paused member's own memory is not reserved until it is resumed.
 	credit := int64(0)
 	if m.cfg.WarmPool != nil {
-		credit = m.cfg.WarmPool.ReservedMemoryMB()
+		credit = m.cfg.WarmPool.ReservedMemoryFor(strings.TrimSpace(sandboxID))
 	}
 	// A credit never exceeds this sandbox's own size: a create that asked for a smaller
 	// sandbox than the member it leased is still charged for the sandbox it asked for, and
@@ -467,8 +479,23 @@ func (m *Manager) admitLease(size sandboxSize, owner string) error {
 		credit = int64(size.memoryMB)
 	}
 	current.creditMB = credit
-	// A lease copies no disk the node has not already made: the member's disk exists.
-	return m.admitOne(current, size, 0, owner)
+	return m.admitOne(current, size, reservation, owner)
+}
+
+// holdLeaseMemory counts a resumed (paused-tier) member's memory while its sandbox
+// record is being written, and returns the release for once the record carries it or
+// the adoption failed. It is the explicit hold that closes the paused handoff window.
+func (m *Manager) holdLeaseMemory(memoryMB int64) func() {
+	if memoryMB <= 0 {
+		return func() {}
+	}
+	m.leasePendingMB.Add(memoryMB)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.leasePendingMB.Add(-memoryMB)
+		})
+	}
 }
 
 // admitWarmFill decides whether the node can afford one warm running member of this key

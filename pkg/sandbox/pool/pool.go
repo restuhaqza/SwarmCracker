@@ -251,6 +251,14 @@ type Adopter interface {
 	Adopt(ctx context.Context, m Member, req ClaimRequest) (Member, error)
 }
 
+// Reverter is the optional inverse of Adopter for the one failure an Adopter cannot
+// roll back itself: a lease that adopted successfully and then could not be committed.
+// The pool calls it before discarding the member, so no ready sandbox record is left
+// pointing at a VM that is about to be freed. A test Adopter need not implement it.
+type Reverter interface {
+	Revert(ctx context.Context, m Member, req ClaimRequest) error
+}
+
 // Discarder frees a member the pool will not keep — one it built but cannot hold
 // (over its maximum), one whose adoption failed, or one a caller released after use.
 // It is how a member that never becomes a sandbox still leaves no instance behind.
@@ -408,6 +416,29 @@ type Pool struct {
 	// which sandbox (SBX-061, lease.go). It is the pool's, not a global, because two
 	// pools on one node share no member and therefore no lease.
 	leases *Ledger
+
+	// pendingRunningMB is the guest memory of running fills that were admitted by a
+	// Reserver before their members existed. It is charged from before the fill boots
+	// until the member is admitted (the pool's own list takes over) or discarded, so a
+	// create or a second fill cannot be promised the same RAM during a boot.
+	pendingRunningMB int64
+
+	// cleanups are discard work that failed and is retained for retry: a member is
+	// already out of the pool's count and the only handle that can still free it.
+	cleanupMu sync.Mutex
+	cleanups  []cleanupTask
+}
+
+// cleanupTask is one retained cleanup: the member to free, and if its lease was kept
+// because the free failed, the sandbox/instance keys to release once it succeeds. A
+// revert is retried ahead of the discard when an Adopter's rollback also failed.
+type cleanupTask struct {
+	member    Member
+	request   ClaimRequest
+	instance  string
+	release   bool
+	revert    bool
+	onSuccess func()
 }
 
 // New builds a pool from the node's declared specs, or says what is missing. It
@@ -480,16 +511,27 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 		return Lease{}, err
 	}
 
+	// Finish any retained cleanup from an earlier failed release or discard. It is best
+	// effort here: a cleanup that still fails stays retained and the claim continues.
+	if err := p.retryCleanups(ctx); err != nil {
+		log.Warn().Err(err).Msg("Could not finish a retained warm pool cleanup; it stays queued")
+	}
+
 	p.mu.Lock()
 	state, ok := p.pools[req.Key]
 	if !ok {
 		p.mu.Unlock()
 		return Lease{}, fmt.Errorf("%w: no pool for %s", ErrEmpty, req.Key)
 	}
+	// A duplicate claim is refused before a healthy member is taken: the ledger holds
+	// the sandbox key, so no member should be drained and discarded for a repeated call.
+	if _, held := p.leases.Lookup(req.SandboxID); held {
+		p.mu.Unlock()
+		return Lease{}, fmt.Errorf("%w: sandbox %q already holds a lease", ErrLeased, req.SandboxID)
+	}
 	member, tier, ok := state.take(req.Tier.normalize())
-	p.mu.Unlock()
-
 	if !ok {
+		p.mu.Unlock()
 		// Nothing to lease: ask the pool to rebuild, but do not wait for it. The
 		// caller's fallback is a cold create, which must not queue behind a boot.
 		p.kick()
@@ -499,34 +541,63 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 	// different from the request's preference.
 	member.Tier = tier
 
-	// The ledger is what makes "no two leases on one instance" true whatever the member's
-	// history: a filler that reused an instance ID, two pools over one template, an
-	// adopter that rekeys. A member the ledger refuses is NOT put back in the pool — it
-	// would be taken again by the next claim (the stack is LIFO) and refuse that one too,
-	// so the pool would answer ErrEmpty for nobody and a caller would never fall back to
-	// a cold create. It is freed instead, which is the honest answer: this instance is
+	// The ledger reservation happens while the pool lock is still held, so the member
+	// is never absent from both the pool's lists and the ledger: a concurrent claim or
+	// create measuring HeldMemoryMB sees it either in the pool or in the reservation.
+	//
+	// A member the ledger refuses is NOT put back in the pool — if the conflict is its
+	// instance it would be taken again by the next claim (the stack is LIFO) and refuse
+	// that one too. It is freed instead, which is the honest answer: this instance is
 	// not leaseable right now, and the node must not hold it warm.
 	if err := p.leases.Reserve(member, req); err != nil {
-		_ = p.discard(ctx, member)
+		p.mu.Unlock()
+		derr := p.discardOrQueue(ctx, cleanupTask{member: member})
 		p.kick()
+		if derr != nil {
+			return Lease{}, errors.Join(err, derr)
+		}
 		return Lease{}, err
 	}
+	p.mu.Unlock()
 
 	adopted, err := p.cfg.Adopter.Adopt(ctx, member, req)
 	if err != nil {
-		// The member is out of the pool and not usable: free it, drop the reservation
-		// and refill the slot.
-		p.leases.Release(req.SandboxID, member.InstanceID)
-		_ = p.discard(ctx, member)
+		// The member is out of the pool and not usable: free it, and only drop the
+		// reservation once the free succeeded (or queue the retry that will).
+		derr := p.discardOrQueue(ctx, cleanupTask{
+			member:   member,
+			request:  req,
+			instance: member.InstanceID,
+			release:  true,
+		})
 		p.kick()
+		if derr != nil {
+			return Lease{}, fmt.Errorf("pool: adopt a member for sandbox %q: %w", req.SandboxID, errors.Join(err, derr))
+		}
 		return Lease{}, fmt.Errorf("pool: adopt a member for sandbox %q: %w", req.SandboxID, err)
 	}
 
 	lease := Lease{Member: adopted, Request: req, At: p.cfg.Now().UTC()}
 	if err := p.leases.Commit(req.SandboxID, lease); err != nil {
-		p.leases.Release(req.SandboxID, member.InstanceID)
-		_ = p.discard(ctx, adopted)
+		task := cleanupTask{
+			member:   adopted,
+			request:  req,
+			instance: member.InstanceID,
+			release:  true,
+		}
+		if reverter, ok := p.cfg.Adopter.(Reverter); ok {
+			if rerr := reverter.Revert(context.WithoutCancel(ctx), adopted, req); rerr != nil {
+				task.revert = true
+				p.queueCleanup(task)
+				p.kick()
+				return Lease{}, errors.Join(err, rerr)
+			}
+		}
+		derr := p.discardOrQueue(ctx, task)
 		p.kick()
+		if derr != nil {
+			return Lease{}, errors.Join(err, derr)
+		}
 		return Lease{}, err
 	}
 
@@ -544,11 +615,24 @@ func (p *Pool) Claim(ctx context.Context, req ClaimRequest) (Lease, error) {
 // sandbox ID was leased again — is refused with ErrStaleLease and frees nothing: the
 // instance belongs to whoever holds it now, and freeing it here would take it from them.
 func (p *Pool) Release(ctx context.Context, lease Lease) error {
-	if !p.leases.Release(lease.Request.SandboxID, lease.Member.InstanceID) {
+	leaseNow, ok := p.leases.Lookup(lease.Request.SandboxID)
+	if !ok || leaseNow.Member.InstanceID != lease.Member.InstanceID {
 		return fmt.Errorf("%w: sandbox %q does not hold instance %q", ErrStaleLease, lease.Request.SandboxID, lease.Member.InstanceID)
 	}
+	// Discard first, release the ledger entry only after it succeeded: a failed free
+	// keeps the lease retryable through this same call (and queued for a later pass),
+	// rather than turning the retry into ErrStaleLease with the VM leaked.
+	err := p.discardOrQueue(ctx, cleanupTask{
+		member:   leaseNow.Member,
+		request:  leaseNow.Request,
+		instance: leaseNow.Member.InstanceID,
+		release:  true,
+	})
+	if err != nil {
+		return err
+	}
 	p.kick()
-	return p.discard(ctx, lease.Member)
+	return nil
 }
 
 // Lease returns the lease a sandbox holds, if it still holds one. It is how a caller
@@ -595,12 +679,14 @@ func (p *Pool) Keys() []Key {
 // makes it expensive to fill.
 //
 // A running member that is reserved but not yet committed — taken by a claim in progress —
-// is still counted. Without that, a create could be admitted against a node whose member
-// is mid-handoff, and be followed by the record that makes the same memory spent. The
-// member leaves this number when its reservation commits, at which point its record
-// carries it; until then it is the pool's to count, and the leasing create is credited for
-// it (pkg/sandbox admitLease). So there is no window where the memory is counted twice,
-// and none where it is counted zero times.
+// is still counted, and a running fill is counted before its member exists. Without
+// either, a create could be admitted against a node whose member is mid-handoff or
+// mid-boot, and be followed by the record that makes the same memory spent. The member
+// leaves this number when its reservation commits (or its fill hold is released on
+// admission), at which point its record carries it; the leasing create is credited for
+// its own reservation (pkg/sandbox admitLease). The brief overlap while the record is
+// being written is the safe direction, and there is no window where the memory is
+// counted zero times.
 func (p *Pool) HeldMemoryMB() int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -611,6 +697,7 @@ func (p *Pool) HeldMemoryMB() int64 {
 		}
 	}
 	total += p.leases.ReservedMemoryMB()
+	total += p.pendingRunningMB
 	return total
 }
 
@@ -621,6 +708,84 @@ func (p *Pool) HeldMemoryMB() int64 {
 // pkg/sandbox's admitLease for the order that makes this exact.
 func (p *Pool) ReservedMemoryMB() int64 {
 	return p.leases.ReservedMemoryMB()
+}
+
+// ReservedMemoryFor is the reserved memory of one sandbox's claim, not every claim in
+// flight: a lease is credited only for the member it is taking over, so a paused lease
+// can never borrow a running lease's reservation.
+func (p *Pool) ReservedMemoryFor(sandbox string) int64 {
+	return p.leases.ReservedMemoryFor(sandbox)
+}
+
+// HoldFillMemory records the memory of one admitted fill before it boots, and returns
+// the release for the moment its fate is settled. It is what makes a fill visible to
+// HeldMemoryMB while no member exists yet.
+func (p *Pool) HoldFillMemory(key Key, tier Tier) func() {
+	if tier != TierRunning {
+		return func() {}
+	}
+	amount := int64(key.MemoryMB)
+	p.mu.Lock()
+	p.pendingRunningMB += amount
+	p.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.pendingRunningMB -= amount
+			if p.pendingRunningMB < 0 {
+				p.pendingRunningMB = 0
+			}
+			p.mu.Unlock()
+		})
+	}
+}
+
+// MemberIDs lists the pool member and instance identities currently held warm. ID
+// allocation consults it so a sandbox cannot be created under a name a pool member
+// already uses for its namespace, disk or instance.
+func (p *Pool) MemberIDs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var ids []string
+	for _, state := range p.pools {
+		for _, m := range state.paused {
+			ids = append(ids, memberIDs(m)...)
+		}
+		for _, m := range state.running {
+			ids = append(ids, memberIDs(m)...)
+		}
+	}
+	return ids
+}
+
+func memberIDs(m Member) []string {
+	switch {
+	case m.ID == "" && m.InstanceID == "":
+		return nil
+	case m.ID == "":
+		return []string{m.InstanceID}
+	case m.InstanceID == "" || m.InstanceID == m.ID:
+		return []string{m.ID}
+	default:
+		return []string{m.ID, m.InstanceID}
+	}
+}
+
+// ReleaseSandbox releases the live lease a sandbox holds if it still holds the instance
+// the teardown found, so removing or reaping a leased sandbox does not leave a dead
+// lease in the ledger until the process restarts. A sandbox with no matching lease is
+// already done, which makes a retried teardown idempotent.
+func (p *Pool) ReleaseSandbox(ctx context.Context, sandbox, instance string) error {
+	lease, ok := p.leases.Lookup(sandbox)
+	if !ok {
+		return nil
+	}
+	if lease.Member.InstanceID != instance {
+		return nil
+	}
+	return p.Release(ctx, lease)
 }
 
 // kick asks for a refill without blocking. The channel is buffered to one, so a burst
@@ -653,4 +818,76 @@ func (p *Pool) discard(ctx context.Context, m Member) error {
 		return fmt.Errorf("pool: free member %q (instance %q): %w", m.ID, m.InstanceID, err)
 	}
 	return nil
+}
+
+// cleanup runs one retained cleanup: roll back the Adopt's record if that failed too,
+// discard the member, and only then release what the ledger keys keep. The ledger is
+// released last so a failure keeps the lease retryable rather than losing the only key
+// that names the leaked instance.
+func (p *Pool) cleanup(ctx context.Context, task cleanupTask) error {
+	if task.revert {
+		if reverter, ok := p.cfg.Adopter.(Reverter); ok {
+			if err := reverter.Revert(context.WithoutCancel(ctx), task.member, task.request); err != nil {
+				return fmt.Errorf("pool: roll back sandbox %q: %w", task.request.SandboxID, err)
+			}
+		}
+	}
+	if err := p.discard(ctx, task.member); err != nil {
+		return err
+	}
+	if task.release {
+		p.leases.Release(task.request.SandboxID, task.instance)
+	}
+	if task.onSuccess != nil {
+		task.onSuccess()
+	}
+	return nil
+}
+
+// discardOrQueue runs a cleanup and retains it for retry when it fails, so a transient
+// discarder failure does not become a permanent leak with no handle left to retry it.
+func (p *Pool) discardOrQueue(ctx context.Context, task cleanupTask) error {
+	if err := p.cleanup(ctx, task); err != nil {
+		p.queueCleanup(task)
+		return err
+	}
+	return nil
+}
+
+func (p *Pool) queueCleanup(task cleanupTask) {
+	p.cleanupMu.Lock()
+	p.cleanups = append(p.cleanups, task)
+	p.cleanupMu.Unlock()
+}
+
+// retryCleanups tries every retained cleanup once, dropping the ones whose lease another
+// path already released or whose discard now succeeds, and keeping the rest.
+func (p *Pool) retryCleanups(ctx context.Context) error {
+	p.cleanupMu.Lock()
+	tasks := p.cleanups
+	p.cleanups = nil
+	p.cleanupMu.Unlock()
+	if len(tasks) == 0 {
+		return nil
+	}
+	var remaining []cleanupTask
+	var problems []error
+	for _, task := range tasks {
+		if task.release {
+			lease, ok := p.leases.Lookup(task.request.SandboxID)
+			if !ok || lease.Member.InstanceID != task.instance {
+				continue
+			}
+		}
+		if err := p.cleanup(ctx, task); err != nil {
+			problems = append(problems, err)
+			remaining = append(remaining, task)
+		}
+	}
+	if len(remaining) > 0 {
+		p.cleanupMu.Lock()
+		p.cleanups = append(p.cleanups, remaining...)
+		p.cleanupMu.Unlock()
+	}
+	return errors.Join(problems...)
 }

@@ -66,8 +66,9 @@ type Ledger struct {
 	byInstance map[string]string // instance ID -> the sandbox that holds it
 	// reserved marks the sandboxes whose lease is reserved but not yet committed. A
 	// reservation's instance memory is still counted by the pool (see Pool.HeldMemoryMB)
-	// until the sandbox's own record takes it over, and a claim that is about to lease it
-	// is credited for it, so the memory is counted exactly once across the handoff.
+	// until the sandbox's own record commits it, and a claim that is about to lease it
+	// is credited for its own reservation, so a running handoff is never counted zero
+	// times (the brief overlap while the record is written is the safe direction).
 	reserved map[string]Member
 }
 
@@ -172,6 +173,21 @@ func (l *Ledger) Release(sandbox, instance string) bool {
 		delete(l.byInstance, lease.Member.InstanceID)
 	}
 	return true
+}
+
+// ReservedMemoryFor is the reserved memory of one sandbox's claim, not every claim in
+// flight: a lease is credited only for the member it is taking over, so a paused lease
+// can never borrow a running lease's reservation. A paused member holds no RAM until it
+// is resumed, so it has no reservation here (the adopter holds its memory explicitly
+// when it resumes one).
+func (l *Ledger) ReservedMemoryFor(sandbox string) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m, ok := l.reserved[sandbox]
+	if !ok || m.Tier != TierRunning {
+		return 0
+	}
+	return int64(m.Key.MemoryMB)
 }
 
 // ReservedMemoryMB is the guest memory of the members whose lease is reserved but whose
