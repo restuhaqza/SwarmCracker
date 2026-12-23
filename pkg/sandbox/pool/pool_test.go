@@ -146,8 +146,11 @@ func (d *fakeDiscarder) Discard(ctx context.Context, m Member) error {
 	if d.refuseCancelled && ctx.Err() != nil {
 		return errors.New("discard refused: the context was already cancelled")
 	}
+	if d.failWith != nil {
+		return d.failWith
+	}
 	d.freed = append(d.freed, m)
-	return d.failWith
+	return nil
 }
 
 func (d *fakeDiscarder) all() []Member {

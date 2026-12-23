@@ -66,6 +66,12 @@ func (p *Pool) Refill(ctx context.Context) (built int, failed int, err error) {
 	p.refillMu.Lock()
 	defer p.refillMu.Unlock()
 
+	// Finish retained cleanups before deciding holes: a member whose free failed in an
+	// earlier claim or release is retried here rather than leaked.
+	if err := p.retryCleanups(ctx); err != nil {
+		log.Warn().Err(err).Msg("Could not finish a retained warm pool cleanup; it stays queued")
+	}
+
 	// Decide every hole before building any of them, under the lock, so the set of work
 	// is one snapshot rather than a count that changes as fills complete.
 	var holes []hole
@@ -149,18 +155,24 @@ func (p *Pool) Refill(ctx context.Context) (built int, failed int, err error) {
 		// the pool filled up is discarded rather than silently kept. If that discard
 		// fails it is not counted as built: the slot is a hole and the member is a leak
 		// the caller must hear about, so it is reported as a failure rather than swallowed.
-		// Either way the fill's reservation is released: the pool never counts this
-		// member, so nothing else will.
+		// In both outcomes the fill's reservation is released once the member's fate is
+		// settled: on admit the pool's own list takes over, and on discard the memory is
+		// no longer held. A failed discard retains the release with the cleanup task.
 		if !p.admit(r.key, r.tier, r.member) {
-			if r.release != nil {
-				r.release()
-			}
-			if derr := p.discard(ctx, r.member); derr != nil {
+			if derr := p.discardOrQueue(ctx, cleanupTask{member: r.member, onSuccess: r.release}); derr != nil {
 				failed++
 			}
 			continue
 		}
 		built++
+		// A Reserver may opt in to handing its reservation over on admit, because it
+		// holds the in-flight memory separately from the pool's own list. A Reserver
+		// that does not (a budget fake, or an external admission) keeps the original
+		// contract: its release is for the member that never enters the pool, and the
+		// pool's own count is what carries an admitted member.
+		if releaser, ok := p.cfg.Reserver.(interface{ ReleaseOnAdmit() bool }); ok && releaser.ReleaseOnAdmit() && r.release != nil {
+			r.release()
+		}
 	}
 	<-feederDone
 	return built, failed, ctx.Err()
@@ -200,9 +212,9 @@ func (p *Pool) holesFor(key Key) []hole {
 // settle once it knows the member's fate.
 //
 // Reserve runs first, so a node that cannot afford the member never starts its boot. The
-// release is called by the collector when the member is discarded (it never entered the
-// pool, so the pool does not count it) and is dropped when the member is admitted (the
-// pool's own count takes over, and keeping the reservation would count it twice).
+// release is handed back to settle once the member's fate is known: called when it is
+// admitted (the pool's own count takes over from the in-flight hold) or after it is
+// discarded (it never entered the pool). Both paths release it exactly once.
 func (p *Pool) fillReserved(ctx context.Context, key Key, tier Tier) (Member, func(), error) {
 	release := func() {}
 	if p.cfg.Reserver != nil {

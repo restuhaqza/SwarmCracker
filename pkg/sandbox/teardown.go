@@ -154,6 +154,17 @@ func (m *Manager) Remove(ctx context.Context, id string) (Freed, error) {
 		return freed, err
 	}
 
+	// A leased sandbox ends its pool lease here, after teardown freed the VM it named:
+	// leaving the ledger entry live would refuse the sandbox ID for the life of the
+	// process and leave Pool.Lease reporting a member that no longer exists.
+	if releaser, ok := m.cfg.WarmPool.(leaseReleaser); ok {
+		if err := releaser.ReleaseSandbox(ctx, rec.ID, rec.InstanceID()); err != nil {
+			log.Warn().Err(err).Str("sandbox_id", rec.ID).
+				Msg("Could not release a removed sandbox's pool lease; its record stays so the next removal retries it")
+			return freed, fmt.Errorf("sandbox %s: release its pool lease: %w", rec.ID, err)
+		}
+	}
+
 	if m.cfg.RevokeTokens != nil {
 		n, err := m.cfg.RevokeTokens(ctx, rec.ID)
 		freed.APITokens = n
@@ -322,6 +333,13 @@ func (m *Manager) freeResidual(ctx context.Context, rec *Record, freed *Freed) e
 	}
 
 	return errors.Join(problems...)
+}
+
+// leaseReleaser is the pool hook a teardown uses to end the lease a removed sandbox
+// held. It is optional (a node with no pool, or a test fake, does not implement it) and
+// takes both identities so it can refuse to free a lease another holder now owns.
+type leaseReleaser interface {
+	ReleaseSandbox(ctx context.Context, sandboxID, instanceID string) error
 }
 
 // cgroupPath is the cgroup the jailer created for one instance:

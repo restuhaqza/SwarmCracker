@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"sync"
 
 	"github.com/restuhaqza/swarmcracker/pkg/sandbox/pool"
 )
@@ -21,10 +22,34 @@ type WarmPoolAdmission struct {
 // consult — which is never in production, but keeps a caller from having to check.
 func (m *Manager) AdmitWarmPool() *WarmPoolAdmission { return &WarmPoolAdmission{m: m} }
 
-// Reserve asks the node whether the pool may build one member of this key and tier. It
-// returns no release function: the pool's own count is what carries the memory from the
-// moment the member is admitted, so there is nothing for admission to hold and hand back.
-// The second return is always nil, which the pool reads as "the pool counts it".
+// Reserve asks the node whether the pool may build one member of this key and tier, and
+// records the memory as pending until the member's fate is settled. The check and the
+// hold are taken together under the manager's admission lock, so a create or a second
+// fill cannot measure the node between the answer and the commitment; HeldMemoryMB (for
+// a pool that implements HoldFillMemory) or the manager's own counter counts it until
+// the returned release is called on admission or failure.
 func (a *WarmPoolAdmission) Reserve(_ context.Context, key pool.Key, tier pool.Tier) (func(), error) {
-	return nil, a.m.admitWarmFill(key, tier)
+	a.m.admitMu.Lock()
+	defer a.m.admitMu.Unlock()
+	if err := a.m.admitWarmFill(key, tier); err != nil {
+		return nil, err
+	}
+	if tier != pool.TierRunning {
+		return func() {}, nil
+	}
+	if holder, ok := a.m.cfg.WarmPool.(fillMemoryHolder); ok {
+		return holder.HoldFillMemory(key, tier), nil
+	}
+	amount := int64(key.MemoryMB)
+	a.m.warmFillPendingMB.Add(amount)
+	var once sync.Once
+	return func() {
+		once.Do(func() { a.m.warmFillPendingMB.Add(-amount) })
+	}, nil
 }
+
+// ReleaseOnAdmit tells the pool that this Reserver's release must also be called when a
+// member is admitted: the in-flight hold is tracked separately (in HeldMemoryMB via
+// HoldFillMemory, or in the manager's own counter for a fake pool), so the pool's own
+// member count replaces it and leaving the hold live would count the memory twice.
+func (a *WarmPoolAdmission) ReleaseOnAdmit() bool { return true }

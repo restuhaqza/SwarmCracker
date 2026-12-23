@@ -29,21 +29,35 @@ import (
 // holds unclaimed; reserved is a member already taken by a claim but not yet recorded,
 // which the pool still counts. HeldMemoryMB is their sum, exactly as the real pool's is.
 type countingPool struct {
-	mu       sync.Mutex
-	idle     int64
-	reserved int64
+	mu         sync.Mutex
+	idle       int64
+	reservedBy map[string]int64
 }
 
 func (p *countingPool) HeldMemoryMB() int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.idle + p.reserved
+	total := p.idle
+	for _, mib := range p.reservedBy {
+		total += mib
+	}
+	return total
 }
 
 func (p *countingPool) ReservedMemoryMB() int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.reserved
+	var total int64
+	for _, mib := range p.reservedBy {
+		total += mib
+	}
+	return total
+}
+
+func (p *countingPool) ReservedMemoryFor(sandbox string) int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reservedBy[sandbox]
 }
 
 // set makes the pool hold mib of idle members and nothing in flight.
@@ -51,13 +65,13 @@ func (p *countingPool) set(mib int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.idle = mib
-	p.reserved = 0
+	p.reservedBy = nil
 }
 
-// reserve moves mib of the pool's memory out of the idle set and into a claim that is not
-// yet recorded: the member is taken, but the pool still holds it, which is the real pool's
+// reserve moves mib of the pool's memory into one sandbox's claim that is not yet
+// recorded: the member is taken, but the pool still holds it, which is the real pool's
 // behaviour between Reserve and Commit.
-func (p *countingPool) reserve(mib int64) {
+func (p *countingPool) reserve(sandbox string, mib int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if mib > p.idle {
@@ -65,7 +79,10 @@ func (p *countingPool) reserve(mib int64) {
 	} else {
 		p.idle -= mib
 	}
-	p.reserved = mib
+	if p.reservedBy == nil {
+		p.reservedBy = map[string]int64{}
+	}
+	p.reservedBy[sandbox] = mib
 }
 
 // TestWarmPoolMemoryIsCountedAgainstTheNode is the fix: a create that would fit an empty
@@ -123,19 +140,19 @@ func TestALeaseFitsWhenTheRunningTierUsesTheWholeBudget(t *testing.T) {
 	})
 
 	// No reservation yet: a fresh boot does not fit, because the pool holds the budget.
-	require.Error(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 256}, "a"),
+	require.Error(t, f.manager.admitLease("sbx-new", sandboxSize{vcpus: 1, memoryMB: 256}, 0, "a"),
 		"a boot that needs new memory cannot fit a node the pool fills")
 
 	// The claim on a 256 MiB running member is in flight: the pool still counts it, and
 	// the create leasing it is credited that exact memory.
-	pool.reserve(256)
-	require.NoError(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 256}, "a"),
+	pool.reserve("sbx-new", 256)
+	require.NoError(t, f.manager.admitLease("sbx-new", sandboxSize{vcpus: 1, memoryMB: 256}, 0, "a"),
 		"the lease takes memory the pool already spent, so it needs no headroom for a second copy")
 
 	// The credit is capped at the sandbox's own size: leasing a 1 GiB member's memory for
 	// a 256 MiB sandbox still leaves the 768 MiB the pool holds for the bigger member.
-	pool.reserve(1024)
-	require.Error(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 256}, "a"),
+	pool.reserve("sbx-new", 1024)
+	require.Error(t, f.manager.admitLease("sbx-new", sandboxSize{vcpus: 1, memoryMB: 256}, 0, "a"),
 		"a credit larger than the sandbox is capped, so the member's extra memory is still counted")
 }
 
@@ -157,7 +174,7 @@ func TestAReservationInFlightIsStillCounted(t *testing.T) {
 	// but still the pool's, so the total does not dip. A pool that dropped it here would
 	// let a create be admitted against memory that is already spent.
 	before := held.memoryMB
-	pool.reserve(512)
+	pool.reserve("sbx-lease", 512)
 	held, err = f.manager.heldNow()
 	require.NoError(t, err)
 	assert.Equal(t, before, held.memoryMB, "a reserved member is still counted until its record takes over")
@@ -170,7 +187,30 @@ func TestAReservationInFlightIsStillCounted(t *testing.T) {
 	require.Error(t, f.manager.admit(tmpl, sandboxSize{vcpus: 1, memoryMB: 256}, "a"))
 
 	// While the leasing create is admitted, because it is taking the memory over.
-	require.NoError(t, f.manager.admitLease(sandboxSize{vcpus: 1, memoryMB: 512}, "a"))
+	require.NoError(t, f.manager.admitLease("sbx-lease", sandboxSize{vcpus: 1, memoryMB: 512}, 0, "a"))
+}
+
+// Finding 11: a paused lease's credit is its own claim's reservation, not another
+// sandbox's running reservation. With 256 MiB reserved by sbx-other, a 512 MiB paused
+// lease must not be told 256 MiB of it is free for it.
+func TestAPausedLeaseIsNotCreditedForAnotherSandboxsReservation(t *testing.T) {
+	pool := &countingPool{reservedBy: map[string]int64{"sbx-other": 256}}
+	f := newFixtureWith(t, func(cfg *Config) {
+		cfg.Quota.MemoryMB = 512
+		cfg.WarmPool = pool
+	})
+
+	held, err := f.manager.heldNow()
+	require.NoError(t, err)
+	assert.Equal(t, int64(256), held.memoryMB, "the other lease's running reservation is counted")
+
+	err = f.manager.admitLease("sbx-paused", sandboxSize{vcpus: 1, memoryMB: 512}, 0, "a")
+	require.Error(t, err, "256 MiB used plus 512 MiB asked for does not fit a 512 MiB node")
+	assert.ErrorIs(t, err, ErrQuota)
+
+	// The reservation belongs to sbx-other: its own lease is still credited for it.
+	require.NoError(t, f.manager.admitLease("sbx-other", sandboxSize{vcpus: 1, memoryMB: 256}, 0, "a"),
+		"the reservation's own claim is credited")
 }
 
 // TestTheSameNodeWithoutAPoolAdmitsTheCreate is the control: the difference above is the

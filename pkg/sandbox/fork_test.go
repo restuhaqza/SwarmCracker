@@ -50,6 +50,10 @@ type fakeSnapshots struct {
 	paused    bool
 	pausedAt  []string
 	resumedAt []string
+	// onResume runs inside Resume before it returns, so a test can observe the
+	// node's memory accounting at the moment a paused member is awake but its
+	// sandbox record is not written yet.
+	onResume func()
 }
 
 func (f *fakeSnapshots) CreateSnapshot(_ context.Context, instanceID, socketPath string, opts snapshot.CreateOptions) (*snapshot.SnapshotInfo, error) {
@@ -128,6 +132,9 @@ func (f *fakeSnapshots) Resume(_ context.Context, socketPath string) error {
 		return f.err
 	}
 	f.paused = false
+	if f.onResume != nil {
+		f.onResume()
+	}
 	return nil
 }
 

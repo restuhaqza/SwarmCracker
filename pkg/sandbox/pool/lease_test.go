@@ -206,8 +206,9 @@ func TestClaimRefusesAMisbehavingFiller(t *testing.T) {
 }
 
 // TestClaimRefusesASandboxAlreadyLeased: claiming an ID that already has a lease is
-// refused, because the second claim would rekey an instance the first is still using. The
-// member it took is freed rather than returned to the top of the stack.
+// refused, because the second claim would rekey an instance the first is still using.
+// The member it would have taken stays warm in the pool: a repeated claim is not a
+// reason to drain and rebuild a healthy member.
 func TestClaimRefusesASandboxAlreadyLeased(t *testing.T) {
 	h := newHarness(t, Spec{Key: baseKey, Paused: 2})
 	_, err := fillAndClaim(t, h, "sbx-1")
@@ -217,8 +218,13 @@ func TestClaimRefusesASandboxAlreadyLeased(t *testing.T) {
 	_, err = h.pool.Claim(context.Background(), ClaimRequest{Key: baseKey, SandboxID: "sbx-1"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrLeased)
-	assert.Equal(t, 0, h.pool.Available(baseKey)[TierPaused], "the member the refused claim took is not put back")
-	assert.Len(t, h.discarder.all(), 1, "and it is freed rather than leaked")
+	assert.Equal(t, 1, h.pool.Available(baseKey)[TierPaused], "the healthy member stays in the pool")
+	assert.Empty(t, h.discarder.all(), "and is not discarded for a duplicate claim")
+
+	// The same member still serves a claim for a different sandbox.
+	lease, err := h.pool.Claim(context.Background(), ClaimRequest{Key: baseKey, SandboxID: "sbx-2"})
+	require.NoError(t, err)
+	assert.Equal(t, TierPaused, lease.Member.Tier)
 }
 
 // TestLedgerSandboxesAreSorted: the live-lease IDs come back in order, so a caller can

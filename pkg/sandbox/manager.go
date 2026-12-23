@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -20,6 +21,7 @@ import (
 	"github.com/restuhaqza/swarmcracker/pkg/config"
 	"github.com/restuhaqza/swarmcracker/pkg/golden"
 	"github.com/restuhaqza/swarmcracker/pkg/sandbox/netpolicy"
+	"github.com/restuhaqza/swarmcracker/pkg/sandbox/pool"
 	"github.com/restuhaqza/swarmcracker/pkg/snapshot"
 	"github.com/restuhaqza/swarmcracker/pkg/vminstance"
 )
@@ -201,12 +203,22 @@ type Config struct {
 type WarmPool interface {
 	// HeldMemoryMB is the guest memory the pool holds as RAM at this instant: every
 	// running member, in every declared pool, including one whose lease is reserved but
-	// not yet recorded.
+	// not yet recorded and one whose fill is in flight.
 	HeldMemoryMB() int64
 	// ReservedMemoryMB is the memory of the members whose lease is reserved but whose
 	// sandbox record is not written yet — the members a leasing create may be credited
 	// for, because the pool is still counting them and the record will count them next.
 	ReservedMemoryMB() int64
+	// ReservedMemoryFor is the reserved memory of one sandbox's claim, which is what a
+	// lease is credited: a paused lease or another sandbox's lease must not lend it one.
+	ReservedMemoryFor(sandbox string) int64
+}
+
+// fillMemoryHolder is the optional pool hook a filling reserve uses to make its
+// in-flight memory visible through HeldMemoryMB. A WarmPool that does not implement it
+// is still accounted for by the manager's own pending counter.
+type fillMemoryHolder interface {
+	HoldFillMemory(key pool.Key, tier pool.Tier) func()
 }
 
 // Manager creates, runs and removes sandboxes on one node. It is safe for
@@ -216,6 +228,14 @@ type Manager struct {
 	cfg   Config
 	now   func() time.Time
 	slots chan struct{}
+
+	// admitMu serializes an admission decision with the memory commitment it makes, so
+	// a create, a leasing adopt and a warm fill cannot each measure a node the others
+	// are about to spend. It is held over the record write of a create, not over its
+	// boot, and over Reserve's check plus its in-flight hold.
+	admitMu           sync.Mutex
+	warmFillPendingMB atomic.Int64
+	leasePendingMB    atomic.Int64
 
 	// previews are the listeners the preview proxy is serving, by sandbox and guest
 	// port (preview.go). They are the daemon's own memory: a listener is a socket in a
@@ -374,23 +394,37 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (Record, error)
 	// node will not admit must not leave anything behind for this call or a later
 	// teardown to find. The lifetime is admitted here with the rest, so a create
 	// that asked for a life this node will not grant leaves nothing either.
+	//
+	// The admission check and the record write happen under admitMu together: a
+	// concurrent warm fill or lease measuring the node either sees no record and no
+	// hold, or sees this record. Releasing the lock before the record exists would be
+	// a window where the same memory is promised twice.
 	size := m.size(req.VCPUs, req.MemoryMB)
-	if err := m.admit(template, size, req.Owner); err != nil {
-		return Record{}, err
-	}
-	maxTTL, err := m.admitLifetime(req.MaxTTL)
+	m.admitMu.Lock()
+	rec, err := func() (Record, error) {
+		if err := m.admit(template, size, req.Owner); err != nil {
+			return Record{}, err
+		}
+		maxTTL, err := m.admitLifetime(req.MaxTTL)
+		if err != nil {
+			return Record{}, err
+		}
+		id, err := m.allocateID(req.ID)
+		if err != nil {
+			return Record{}, err
+		}
+		rec := m.newRecord(id, req, template, size, maxTTL)
+		if err := m.cfg.Store.Put(rec); err != nil {
+			return Record{}, err
+		}
+		return rec, nil
+	}()
+	m.admitMu.Unlock()
 	if err != nil {
 		return Record{}, err
 	}
-
-	id, err := m.allocateID(req.ID)
-	if err != nil {
-		return Record{}, err
-	}
-
-	rec := m.newRecord(id, req, template, size, maxTTL)
-	if err := m.cfg.Store.Put(rec); err != nil {
-		return Record{}, err
+	if createRecordWritten != nil {
+		createRecordWritten(rec.ID)
 	}
 
 	// From here the record exists, so every failure has to leave it saying what
@@ -453,6 +487,23 @@ func (m *Manager) allocateID(requested string) (string, error) {
 		return "", err
 	} else if taken {
 		return "", fmt.Errorf("%w: %s", ErrExists, id)
+	}
+	// A live instance (a pool member or a sandbox's VM) already owns the namespace, disk
+	// and cgroup a sandbox of this ID would use, so the ID is refused even with no
+	// sandbox record yet.
+	if m.cfg.Instances != nil {
+		if _, taken, err := m.cfg.Instances.Peek(id); err != nil {
+			return "", fmt.Errorf("sandbox: check whether instance %s exists: %w", id, err)
+		} else if taken {
+			return "", fmt.Errorf("%w: %s is an instance ID on this node", ErrExists, id)
+		}
+	}
+	if lister, ok := m.cfg.WarmPool.(interface{ MemberIDs() []string }); ok {
+		for _, memberID := range lister.MemberIDs() {
+			if memberID == id {
+				return "", fmt.Errorf("%w: %s is a warm pool member", ErrExists, id)
+			}
+		}
 	}
 	return id, nil
 }
@@ -683,7 +734,7 @@ func (m *Manager) List() ([]Record, []string, error) {
 
 	out := make([]Record, 0, len(records))
 	for _, rec := range records {
-		if rec.State == StateReady && !m.running(rec.ID) {
+		if rec.State == StateReady && !m.running(rec.InstanceID()) {
 			if failed, err := m.markFailed(&rec, errVMGone); err == nil {
 				rec = failed
 				// The reconcile pass is one of the two places a sandbox turns failed
@@ -712,6 +763,10 @@ func (m *Manager) publish(change Change) {
 
 // errVMGone is the reason a sandbox gets when its VMM is no longer there.
 var errVMGone = errors.New("the sandbox's VMM is gone: the instance is no longer in this node's registry")
+
+// createRecordWritten is a test seam that runs after a create's record is written and
+// before the sandbox is built. It is nil in production.
+var createRecordWritten func(id string)
 
 // running reports whether the node still has a live VM recorded for id.
 func (m *Manager) running(id string) bool {
