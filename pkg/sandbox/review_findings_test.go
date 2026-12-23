@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,13 +82,17 @@ func (noopAdopter) Adopt(_ context.Context, m pool.Member, req pool.ClaimRequest
 
 // recordingDiscarder records every member the pool asked it to free.
 type recordingDiscarder struct {
-	mu    sync.Mutex
-	freed []pool.Member
+	mu       sync.Mutex
+	freed    []pool.Member
+	failWith error
 }
 
 func (d *recordingDiscarder) Discard(_ context.Context, m pool.Member) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.failWith != nil {
+		return d.failWith
+	}
 	d.freed = append(d.freed, m)
 	return nil
 }
@@ -97,6 +102,15 @@ func (d *recordingDiscarder) count() int {
 	defer d.mu.Unlock()
 	return len(d.freed)
 }
+
+// memberIDPool is a WarmPool whose member identities are set by a test, so ID
+// allocation can be checked against a pool member without a real filler.
+type memberIDPool struct {
+	countingPool
+	ids []string
+}
+
+func (p *memberIDPool) MemberIDs() []string { return p.ids }
 
 // Finding 1: a fill in flight reserves its memory before it boots, so neither a create
 // nor a second fill can be promised the same RAM.
@@ -644,4 +658,207 @@ func TestRevertDeletesTheReadyRecordAndRestoresThePoolMember(t *testing.T) {
 	assert.Equal(t, []string{"example.com:443"}, f.network.allows[0])
 	assert.Empty(t, f.network.allows[1])
 	assert.Equal(t, []string{"/run/firecracker/slot-1.sock"}, snaps.pausedAt)
+}
+
+// Finding 5: the cheap Adopt validation refusals happen before any mutation.
+func TestAdoptValidationRefusals(t *testing.T) {
+	f := newFixture(t)
+	valid := leasedMember(t)
+	seedPoolInstance(t, f, valid)
+
+	t.Run("empty sandbox ID", func(t *testing.T) {
+		_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), valid, pool.ClaimRequest{
+			Key: valid.Key, SandboxID: "   ",
+		})
+		assert.ErrorIs(t, err, ErrInvalid)
+	})
+	t.Run("empty instance ID", func(t *testing.T) {
+		member := valid
+		member.InstanceID = "  "
+		_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, pool.ClaimRequest{
+			Key: member.Key, SandboxID: "sbx-check",
+		})
+		assert.ErrorIs(t, err, ErrInvalid)
+	})
+	t.Run("missing template", func(t *testing.T) {
+		member := valid
+		member.Key.Template = "absent@1.0.0"
+		_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, pool.ClaimRequest{
+			Key: member.Key, SandboxID: "sbx-check",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "resolve its template")
+	})
+	t.Run("invalid size", func(t *testing.T) {
+		member := valid
+		member.Key.VCPUs = 0
+		_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, pool.ClaimRequest{
+			Key: member.Key, SandboxID: "sbx-check",
+		})
+		assert.ErrorIs(t, err, ErrInvalid)
+	})
+	t.Run("no instance registry", func(t *testing.T) {
+		original := f.manager.cfg.Instances
+		f.manager.cfg.Instances = nil
+		t.Cleanup(func() { f.manager.cfg.Instances = original })
+		_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), valid, pool.ClaimRequest{
+			Key: valid.Key, SandboxID: "sbx-check",
+		})
+		assert.ErrorIs(t, err, ErrNotImplemented)
+	})
+	t.Run("instance ID mismatch", func(t *testing.T) {
+		f.instances.records["slot-1"] = vminstance.Instance{ID: "other", Kind: vminstance.KindPool}
+		defer seedPoolInstance(t, f, valid)
+		_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), valid, pool.ClaimRequest{
+			Key: valid.Key, SandboxID: "sbx-check",
+		})
+		assert.ErrorIs(t, err, ErrInvalid)
+	})
+}
+
+// Finding 5: a network policy failure after the instance is re-owned rolls the instance
+// back, and the rollback reports a network restore failure instead of swallowing it.
+func TestAdoptRollsBackWhenNetworkPolicyFails(t *testing.T) {
+	f := newFixture(t)
+	member := leasedMember(t)
+	seedPoolInstance(t, f, member)
+	f.network.attachErr = errors.New("attach boom")
+
+	_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, pool.ClaimRequest{
+		Key: member.Key, SandboxID: "sbx-leased", Allow: []string{"example.com:443"},
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "attach boom")
+	inst, found, peekErr := f.instances.Peek("slot-1")
+	require.NoError(t, peekErr)
+	require.True(t, found)
+	assert.Equal(t, vminstance.KindPool, inst.Kind)
+	assert.Empty(t, inst.OwnerID)
+	_, found, getErr := f.store.Get("sbx-leased")
+	require.NoError(t, getErr)
+	assert.False(t, found)
+}
+
+// Finding 5: when re-owning a resumed paused member fails, the VM is paused again and
+// the admission hold is released.
+func TestAdoptPausesAgainWhenReowningAFailedPausedMember(t *testing.T) {
+	snaps := &fakeSnapshots{dir: t.TempDir()}
+	f := newFixtureWith(t, func(cfg *Config) { cfg.Snapshots = snaps })
+	member := leasedMember(t)
+	member.Tier = pool.TierPaused
+	seedPoolInstance(t, f, member)
+	f.instances.writeErr = errors.New("registry read-only")
+
+	_, err := f.manager.AdoptWarmPool().Adopt(context.Background(), member, pool.ClaimRequest{
+		Key: member.Key, SandboxID: "sbx-leased",
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "registry read-only")
+	assert.Equal(t, []string{"/run/firecracker/slot-1.sock"}, snaps.pausedAt)
+	held, heldErr := f.manager.heldNow()
+	require.NoError(t, heldErr)
+	assert.Equal(t, int64(0), held.memoryMB, "the paused handoff hold is released")
+}
+
+// Finding 1: for a WarmPool that does not implement HoldFillMemory, the manager's own
+// pending counter still makes the fill visible and serializes a second fill.
+func TestWarmFillAdmissionFallbackForNonHolderPool(t *testing.T) {
+	cp := &countingPool{}
+	f := newFixtureWith(t, func(cfg *Config) {
+		cfg.Quota.MemoryMB = 512
+		cfg.WarmPool = cp
+	})
+	adapter := f.manager.AdmitWarmPool()
+	key := pool.Key{Template: "base@1.0.0", VCPUs: 1, MemoryMB: 512}
+
+	release, err := adapter.Reserve(context.Background(), key, pool.TierRunning)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+
+	held, err := f.manager.heldNow()
+	require.NoError(t, err)
+	assert.Equal(t, int64(512), held.memoryMB, "the fallback hold counts the in-flight fill")
+
+	_, err = adapter.Reserve(context.Background(), key, pool.TierRunning)
+	require.Error(t, err, "a second fill cannot spend the same memory")
+	assert.ErrorIs(t, err, ErrQuota)
+
+	release()
+	held, err = f.manager.heldNow()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), held.memoryMB)
+
+	paused, err := adapter.Reserve(context.Background(), key, pool.TierPaused)
+	require.NoError(t, err)
+	held, err = f.manager.heldNow()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), held.memoryMB, "a paused fill holds no RAM")
+	paused()
+}
+
+// Finding 8: an ID a warm pool member holds is refused even when no instance or sandbox
+// record carries it yet.
+func TestCreateRefusesAnIDHeldByAWarmPoolMember(t *testing.T) {
+	mp := &memberIDPool{ids: []string{"slot-1"}}
+	f := newFixtureWith(t, func(cfg *Config) { cfg.WarmPool = mp })
+
+	_, err := f.manager.Create(context.Background(), CreateRequest{
+		Template: "base", ID: "slot-1",
+	})
+	require.ErrorIs(t, err, ErrExists)
+	assert.Empty(t, f.network.attached)
+}
+
+// Finding 10: a failed pool release keeps the removal retryable and leaves the record
+// as the handle for the retry.
+func TestRemoveKeepsRecordWhenPoolLeaseReleaseFails(t *testing.T) {
+	f := newFixture(t)
+	member := leasedMember(t)
+	key := member.Key
+	seedPoolInstance(t, f, member)
+	discarder := &recordingDiscarder{}
+	p, err := pool.New(pool.Config{
+		Filler:    fixedFiller{member: member},
+		Adopter:   f.manager.AdoptWarmPool(),
+		Discarder: discarder,
+		Reserver:  f.manager.AdmitWarmPool(),
+	}, pool.Spec{Key: key, Running: 1})
+	require.NoError(t, err)
+	f.manager.cfg.WarmPool = p
+
+	_, _, err = p.Refill(context.Background())
+	require.NoError(t, err)
+	_, err = p.Claim(context.Background(), pool.ClaimRequest{
+		Key: key, Tier: pool.TierRunning, SandboxID: "sbx-leased",
+	})
+	require.NoError(t, err)
+
+	original := stopVMM
+	stopVMM = func(int, time.Duration) error { return nil }
+	t.Cleanup(func() { stopVMM = original })
+	f.instances.alive = func(int) bool { return false }
+	tree := t.TempDir()
+	previousBase := cgroupBase
+	cgroupBase = tree
+	t.Cleanup(func() { cgroupBase = previousBase })
+
+	discarder.failWith = errors.New("discard busy")
+	_, err = f.manager.Remove(context.Background(), "sbx-leased")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "release its pool lease")
+	stored, still, getErr := f.store.Get("sbx-leased")
+	require.NoError(t, getErr)
+	require.True(t, still)
+	assert.Equal(t, StateStopped, stored.State)
+	_, leaseHeld := p.Lease("sbx-leased")
+	assert.True(t, leaseHeld, "the lease stays held when its discard failed")
+
+	discarder.failWith = nil
+	_, err = f.manager.Remove(context.Background(), "sbx-leased")
+	require.NoError(t, err)
+	_, found, getErr := f.store.Get("sbx-leased")
+	require.NoError(t, getErr)
+	assert.False(t, found)
+	_, leaseHeld = p.Lease("sbx-leased")
+	assert.False(t, leaseHeld)
 }
